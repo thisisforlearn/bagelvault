@@ -109,6 +109,44 @@ def test_archive_bundle_overload_raises_overloaded_error(app_config, logger, tmp
         client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
 
 
+def test_landed_file_not_reuploaded_after_overload_error(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = LandedThenOverloadItem(bundle.identifier)
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        tmp_path / name
+    ).read_bytes()
+    result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert result.status == "complete"
+    # Each file sent exactly once: the landed first file was not re-uploaded.
+    assert fake.calls == [artifact.remote_name for artifact in bundle.artifacts]
+
+
+def test_transient_file_failure_retried_once(app_config, logger, tmp_path) -> None:
+    from dataclasses import replace
+
+    bundle = _bundle_for(tmp_path)
+    fake = TransientFailItem(bundle.identifier)
+    client = ArchiveOrgClient(
+        replace(app_config, upload_retries_sleep=0),
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        tmp_path / name
+    ).read_bytes()
+    result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert result.status == "complete"
+    first = bundle.artifacts[0].remote_name
+    assert fake.calls.count(first) == 2  # one failure + one successful retry
+
+
 def test_metadata_helpers() -> None:
     assert _metadata_first(["a", "b"]) == "a"
     assert _metadata_first(None) is None
@@ -273,6 +311,49 @@ class FakeUploadItem:
 
     def derive(self, **kwargs):
         self.derived = True
+
+
+class LandedThenOverloadItem(FakeUploadItem):
+    """Records the file remotely, then raises overload (PUT hit 100%,
+    commit/queue step failed) — the library used to re-upload it blindly."""
+
+    def __init__(self, identifier):
+        super().__init__(identifier)
+        self.calls: list[str] = []
+        self._failed_once = False
+
+    def upload(self, files, metadata, **kwargs):
+        self.exists = True
+        self.metadata.update(metadata)
+        for name in files:
+            path = Path(name)
+            self.calls.append(path.name)
+            self.files[path.name] = SimpleNamespace(name=path.name, size=path.stat().st_size)
+        if not self._failed_once:
+            self._failed_once = True
+            raise RuntimeError(
+                "error uploading video.mp4: Please reduce your request rate. "
+                "- total_tasks_queued exceeds global_limit"
+            )
+        return [SimpleNamespace(status_code=200) for _ in files]
+
+
+class TransientFailItem(FakeUploadItem):
+    def __init__(self, identifier):
+        super().__init__(identifier)
+        self.calls: list[str] = []
+
+    def upload(self, files, metadata, **kwargs):
+        for name in files:
+            self.calls.append(Path(name).name)
+        if len(self.calls) == 1:
+            raise RuntimeError("connection reset by peer")
+        self.exists = True
+        self.metadata.update(metadata)
+        for name in files:
+            path = Path(name)
+            self.files[path.name] = SimpleNamespace(name=path.name, size=path.stat().st_size)
+        return [SimpleNamespace(status_code=200) for _ in files]
 
 
 def test_archive_bundle_uploads_and_marks_complete(app_config, logger, tmp_path) -> None:

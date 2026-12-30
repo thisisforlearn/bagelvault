@@ -168,8 +168,8 @@ class ArchiveOrgClient:
 
         # Per-file resume: skip files already remote with the right size, and
         # never wrap the whole multi-GB upload in a blind retry (a failure at
-        # 95% would restart from file #1). The library's own per-file retries
-        # (upload_retries) handle transient per-file failures.
+        # 95% would restart from file #1). Files upload one at a time via
+        # _upload_one_file, which checks remote state before any re-upload.
         remote_map: dict[str, Any] = {}
         if item.exists:
             try:
@@ -201,59 +201,21 @@ class ArchiveOrgClient:
                 len(bundle.artifacts),
                 len(pending),
             )
-        files = [str(artifact.path) for artifact in pending]
         uploaded_files = 0
-        if files:
+        if pending:
             self.logger.info(
                 "Uploading %d files (%s) for %s",
-                len(files),
+                len(pending),
                 human_bytes(sum(artifact.size for artifact in pending)),
                 bundle.identifier,
             )
-            try:
-                uploaded = item.upload(
-                    files,
-                    metadata=upload_metadata,
-                    access_key=self.credentials.access_key,
-                    secret_key=self.credentials.secret_key,
-                    checksum=True,
-                    verify=True,
-                    queue_derive=False,
-                    verbose=bool(sys.stderr and sys.stderr.isatty()),  # upload progress bars
-                    # Cap library retries: each one re-uploads the whole
-                    # file, so under S3 overload 8 retries just hammer
-                    # harder. Persistent overload is handled by the
-                    # runner's exponential backoff instead.
-                    retries=min(self.config.upload_retries, 3),
-                    retries_sleep=self.config.upload_retries_sleep,
-                    request_kwargs={"timeout": self.config.upload_timeout_seconds},
-                )
-                responses = list(uploaded)
-            except Exception as exc:
-                if is_archive_overloaded(exc):
-                    raise ArchiveOverloadedError(
-                        f"{ARCHIVE_OVERLOADED_HELP} archive.org upload failed for "
-                        f"{bundle.identifier}: {self._redact(exc)}"
-                    ) from exc
-                raise UploadError(
-                    f"archive.org upload failed for {bundle.identifier}: {self._redact(exc)}"
-                ) from exc
-            uploaded_files = sum(
-                1 for response in responses if getattr(response, "status_code", 200) in (200, 201)
+            for artifact in pending:
+                uploaded_files += self._upload_one_file(item, bundle, artifact, upload_metadata)
+        if pending and uploaded_files != len(pending):
+            raise UploadError(
+                f"archive.org accepted only {uploaded_files}/{len(pending)} files "
+                f"for {bundle.identifier}; refusing to mark a partial upload complete"
             )
-            if uploaded_files != len(files):
-                if any(
-                    getattr(response, "status_code", None) in (429, 503) for response in responses
-                ):
-                    raise ArchiveOverloadedError(
-                        f"{ARCHIVE_OVERLOADED_HELP} archive.org upload for "
-                        f"{bundle.identifier} was rate-limited "
-                        f"({uploaded_files}/{len(files)} files accepted)"
-                    )
-                raise UploadError(
-                    f"archive.org accepted only {uploaded_files}/{len(files)} files "
-                    f"for {bundle.identifier}; refusing to mark a partial upload complete"
-                )
 
         item = self._wait_for_owned_item(bundle.identifier, bundle.video_id)
         remote_files = self._wait_for_remote_files(item, bundle)
@@ -297,6 +259,95 @@ class ArchiveOrgClient:
             total_size=bundle.total_size,
             manifest_sha256=(bundle.manifest_artifact.sha256 if bundle.manifest_artifact else None),
         )
+
+    def _upload_one_file(self, item, bundle, artifact, upload_metadata) -> int:
+        """Upload one file with the library's blind retries OFF.
+
+        The library re-uploads the *whole* file on every internal retry —
+        including when the PUT reached 100% and only the commit/queue step
+        hit S3 overload (the 2026-12-30 "480p AV1 done, doing it again"
+        failure). So: one library attempt, then check whether the file
+        actually landed remotely before ever sending it again. Persistent
+        overload raises ArchiveOverloadedError for the runner's backoff,
+        whose resume pass then skips everything already remote.
+        """
+        for attempt in range(2):
+            responses: list[Any] = []
+            error: Exception | None = None
+            try:
+                uploaded = item.upload(
+                    [str(artifact.path)],
+                    metadata=upload_metadata,
+                    access_key=self.credentials.access_key,
+                    secret_key=self.credentials.secret_key,
+                    checksum=True,
+                    verify=True,
+                    queue_derive=False,
+                    verbose=bool(sys.stderr and sys.stderr.isatty()),
+                    retries=0,
+                    retries_sleep=self.config.upload_retries_sleep,
+                    request_kwargs={"timeout": self.config.upload_timeout_seconds},
+                )
+                responses = list(uploaded)
+            except Exception as exc:  # library raises assorted IAError types
+                error = exc
+            if error is None and any(
+                getattr(response, "status_code", 200) in (200, 201) for response in responses
+            ):
+                return 1
+            if self._remote_landed(bundle, artifact):
+                self.logger.info(
+                    "File %s already remote despite the upload error; not re-uploading it",
+                    artifact.remote_name,
+                )
+                return 1
+            overloaded = (error is not None and is_archive_overloaded(error)) or any(
+                getattr(response, "status_code", None) in (429, 503) for response in responses
+            )
+            if overloaded:
+                detail = self._redact(error) if error is not None else "429/503 response"
+                raise ArchiveOverloadedError(
+                    f"{ARCHIVE_OVERLOADED_HELP} archive.org upload of "
+                    f"{artifact.remote_name} to {bundle.identifier} was "
+                    f"rate-limited: {detail}"
+                )
+            if attempt == 0:
+                self.logger.warning(
+                    "Upload of %s to %s failed (%s); retrying the file once in %ds",
+                    artifact.remote_name,
+                    bundle.identifier,
+                    self._redact(error) if error is not None else "no success response",
+                    self.config.upload_retries_sleep,
+                )
+                if self.config.upload_retries_sleep > 0:
+                    time.sleep(self.config.upload_retries_sleep)
+                continue
+            detail = self._redact(error) if error is not None else "no success response"
+            raise UploadError(
+                f"archive.org upload failed for {artifact.remote_name} to "
+                f"{bundle.identifier}: {detail}"
+            )
+        return 0  # unreachable: loop returns or raises
+
+    def _remote_landed(self, bundle, artifact) -> bool:
+        """Fresh remote check: is this exact file already on archive.org?"""
+        try:
+            fresh = self._get_item(
+                bundle.identifier,
+                config=self._ia_config,
+                request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT},
+            )
+            if not fresh.exists:
+                return False
+            remote_file = self._remote_file_map(fresh).get(artifact.remote_name)
+            if remote_file is None or _file_size(remote_file) != artifact.size:
+                return False
+            remote_md5 = getattr(remote_file, "md5", None)
+            if remote_md5:
+                return str(remote_md5).lower() == _md5_file(artifact.path)
+            return True  # listing without md5: size-only,
+        except Exception:
+            return False
 
     def add_to_collection(
         self,
