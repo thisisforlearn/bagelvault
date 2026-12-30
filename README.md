@@ -170,18 +170,174 @@ Active livestreams and upcoming premieres are recorded and deferred, then retrie
 on a later run. Private, members-only, and otherwise unavailable videos are not
 downloaded. The tool does not bypass DRM, paywalls, or private access.
 
-## Windows quick start
+## Windows 11 beginner guide (step by step)
+
+New to this? Follow these steps in order. Everything happens inside this
+project folder — nothing is installed into Windows system folders, and
+downloaded videos always stay in the project's `videos\` folder.
+
+### 0. What you need first (one time)
+
+- **Python 3.10 or newer:** download from <https://www.python.org/downloads/>
+  and tick **"Add python.exe to PATH"** during setup.
+- **FFmpeg** (needed to build the video files): the setup script below
+  installs it for you with `winget`. If that fails, install it manually from
+  <https://ffmpeg.org/download.html> and reopen PowerShell.
+
+### 1. Open PowerShell in the project folder
+
+Open the project folder (`bagelvault`) in File Explorer, click in the empty
+space inside the folder, and choose **"Open in Terminal"** (or hold `Shift`,
+right-click → "Open PowerShell window here"). Make sure you see a prompt like
+`PS D:\...\bagelvault>`.
+
+### 2. Run the one-time setup
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+This creates a private `.venv` folder in the project and installs everything
+into it. It takes a few minutes the first time.
+
+### 3. Turn on the project whenever you use it
+
+PowerShell blocks scripts by default, so allow them for this session only,
+then activate the project environment:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+When it works, your prompt starts with `(.venv)`. You must do this in every
+new PowerShell window before running bagelvault commands. (Not sure? Just use
+`.\.venv\Scripts\python.exe -m bagelvault ...` instead of `python ...` and
+skip activation.)
+
+### 4. Make your local config (one time)
+
+The shipped `config.toml` has `permission_acknowledged = false` on purpose.
+Copy it and flip that one line in **your copy only** (`.local` files are
+never uploaded to GitHub/GitLab):
+
+```powershell
+Copy-Item config.toml config.local.toml
+(notepad config.local.toml)
+```
+
+In Notepad, change `permission_acknowledged = false` to `= true`, save, close.
+From now on, add `--config config.local.toml` to every command below.
+
+### 5. Check everything works
+
+```powershell
+python -m bagelvault --config config.local.toml doctor
+```
+
+All lines should say `[OK ]`. The only acceptable `[FAIL]` before Step 6 is
+"IA credentials".
+
+### 6. Save your archive.org keys once (so you never type them again)
+
+Get your personal S3 keys from <https://archive.org/account/s3.php>
+(**Access Key** and **Secret Key** — treat them like passwords; never paste
+them into files, chat, or GitHub).
+
+Save them into your Windows user environment — from then on, every new
+PowerShell window (and `background.ps1`) sees them automatically:
+
+```powershell
+[Environment]::SetEnvironmentVariable("IA_ACCESS_KEY", "TYPE-YOUR-ACCESS-KEY-HERE", "User")
+[Environment]::SetEnvironmentVariable("IA_SECRET_KEY", "TYPE-YOUR-SECRET-KEY-HERE", "User")
+```
+
+`User` (not `Machine`) means: only your account, no admin needed. The keys
+live in your Windows account settings — **never inside this project**, so
+they cannot be committed or pushed by accident. Close and reopen PowerShell
+once so new windows pick them up, then confirm (this prints only lengths,
+never the keys):
+
+```powershell
+.\.venv\Scripts\python -c "import os; print(len(os.environ.get('IA_ACCESS_KEY','')), len(os.environ.get('IA_SECRET_KEY','')))"
+```
+
+Both numbers must be > 0. (Temporary alternative for one session only:
+`$env:IA_ACCESS_KEY="..."` — that version forgets the keys when the window
+closes.)
+
+### 7. Your first download (test one short video)
+
+```powershell
+python -m bagelvault --config config.local.toml download --batch 1 --only-id OjyPy_4eVdw
+```
+
+Watch the progress bar. When it finishes, look in `videos\OjyPy_4eVdw\bundle\`
+— the finished video files are there. Nothing was uploaded yet.
+
+### 8. Everyday use
+
+```powershell
+# Download + upload 10 videos, then stop cleanly (the normal command):
+python -m bagelvault --config config.local.toml run --batch 10
+
+# Just download 10 (upload later):
+python -m bagelvault --config config.local.toml download --batch 10
+
+# Upload everything already downloaded:
+python -m bagelvault --config config.local.toml upload
+
+# See progress counts / what is already archived:
+python -m bagelvault --config config.local.toml status
+```
+
+Notes that save surprises:
+
+- `run`/`download` stop after the batch size you give (default 10). Run the
+  command again for the next batch — it remembers where it stopped.
+- If the internet drops mid-video, bagelvault waits, then retries that video
+  automatically (partial downloads resume). You do not need to restart it.
+- Downloads stop if free disk space falls below `min_free_gb` (default
+  12 GiB). Upload what you have, then continue.
+- After a successful upload, local copies are deleted
+  (`cleanup_after_upload = true`) to save disk. Add `--no-cleanup` to keep them.
+
+### 9. Long unattended runs (overnight)
+
+```powershell
+# Keeps working in batches until you pause it:
+python -m bagelvault --config config.local.toml auto
+
+# In another PowerShell window, to stop gracefully after the current video:
+python -m bagelvault --config config.local.toml pause
+python -m bagelvault --config config.local.toml resume
+```
+
+Even easier: `powershell -ExecutionPolicy Bypass -File .\background.ps1`
+starts `auto` hidden at every logon (it asks for your IA keys once, hidden,
+and stores them the same User-env way as Step 6). Remove it with
+`.\background.ps1 -Remove`. Logs are in `work\logs\archiver.log`.
+
+### 10. If something goes wrong
+
+| Symptom | Fix |
+|---|---|
+| `permission ... not acknowledged` | You forgot `--config config.local.toml`, or Step 4's edit didn't save. |
+| `IA credentials are missing` | Do Step 6, then close/reopen PowerShell. |
+| `HTTP Error 403: Forbidden` on every video | Your IP is being rate-limited by YouTube. Wait a while, or set a cookies file (`cookies_file` in config) from a logged-in browser session. Do **not** switch `ytdlp_extractor_args` back to `tv_simply,android_vr,...` — those now return 403s (verified). |
+| `Another archiver process is running` | A previous bagelvault is still open (maybe `auto`). Close it, or `pause` it. |
+| `Only X GiB free; stopping` | Free disk space (upload finished videos, then rerun). |
+| Command not found / wrong Python | You are in the wrong folder or `.venv` is not activated — redo Step 3. |
+| Everything fails | Run `doctor` (Step 5) and read its `[FAIL]` lines — they say exactly what is missing. |
+
+## Windows quick start (short version)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 Set-ExecutionPolicy -Scope Process Bypass
 .\.venv\Scripts\Activate.ps1
-python -m bagelvault download --batch 10
-$env:IA_ACCESS_KEY="your-access-key"
-$env:IA_SECRET_KEY="your-secret-key"
-python -m bagelvault upload
-# Or download + upload together in batches of 10:
-python -m bagelvault run --batch 10
+python -m bagelvault --config config.local.toml download --batch 10
+python -m bagelvault --config config.local.toml run --batch 10
 ```
 
 ## Batch mode
