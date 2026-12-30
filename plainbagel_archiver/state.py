@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
 STATUS_PREPARED = "prepared"
+STATUS_DOWNLOADED = "downloaded"
 STATUS_UPLOADING = "uploading"
 STATUS_COMPLETE = "complete"
 STATUS_FAILED = "failed"
@@ -27,6 +28,7 @@ STATUS_UNAVAILABLE = "unavailable"
 ACTIVE_STATUSES = (STATUS_RUNNING, STATUS_PREPARED, STATUS_UPLOADING)
 RETRYABLE_STATUSES = (
     STATUS_PENDING,
+    STATUS_DOWNLOADED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
     STATUS_LIVE,
@@ -317,6 +319,13 @@ class StateStore:
                 WHERE video_id = ?
                 """,
                 (title, upload_date, duration, item_id, utc_iso(), video_id),
+            )
+
+    def refund_attempt(self, video_id: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE videos SET attempts = MAX(attempts - 1, 0) WHERE video_id = ?",
+                (video_id,),
             )
 
     def counts(self) -> dict[str, int]:

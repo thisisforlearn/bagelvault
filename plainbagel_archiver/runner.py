@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from .artifacts import (
     build_item_metadata_for_bundle,
     remove_video_workdir,
 )
+from .compare import compare
 from .config import AppConfig, load_credentials
 from .errors import (
     ArchiverError,
@@ -29,7 +31,9 @@ from .errors import (
 )
 from .formats import build_archive_plan
 from .metadata import make_item_identifier
+from .net import is_online, keep_awake, progress, wait_for_internet
 from .state import (
+    STATUS_DOWNLOADED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
     STATUS_LIVE,
@@ -47,7 +51,7 @@ from .utils import (
     human_bytes,
     utc_iso,
 )
-from .youtube import ChannelSnapshot, YtDlpClient
+from .youtube import AuxiliaryFiles, ChannelSnapshot, YtDlpClient
 
 SUSPECT_STATUSES = {
     STATUS_PREPARED,
@@ -72,6 +76,7 @@ class RunReport:
     discovered: int = 0
     processed: int = 0
     completed: int = 0
+    downloaded: int = 0
     skipped: int = 0
     failed: int = 0
     live: int = 0
@@ -93,58 +98,43 @@ class VerifyReport:
 
 
 class RunLock:
+    """OS file lock, so a crash or reboot never leaves a stale lock behind."""
+
+    OFFSET = 1 << 30  # lock a byte far past the contents so they stay readable
+
     def __init__(self, path: Path):
         self.path = path
-        self.acquired = False
+        self.handle = None
 
     def __enter__(self) -> RunLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
-            try:
-                descriptor = os.open(
-                    self.path,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o600,
-                )
-            except FileExistsError:
-                existing = self._read()
-                if existing is not None:
-                    if _pid_alive(existing):
-                        raise LockError(
-                            f"Another archiver process is running (PID {existing}); "
-                            f"remove {self.path} only if that process is gone"
-                        ) from None
-                elif _lock_is_recent(self.path):
-                    raise LockError(
-                        f"Another archiver process is creating {self.path}; try again shortly"
-                    ) from None
-                self.path.unlink(missing_ok=True)
-                continue
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(
-                    {
-                        "pid": os.getpid(),
-                        "started_at": utc_iso(),
-                    },
-                    handle,
-                )
-                handle.write("\n")
-            self.acquired = True
-            return self
-        raise LockError(f"Could not acquire runner lock at {self.path}")
+        handle = self.path.open("a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(self.OFFSET)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise LockError(f"Another archiver process is running ({self.path})") from None
+        handle.seek(0)
+        handle.truncate()
+        json.dump({"pid": os.getpid(), "started_at": utc_iso()}, handle)
+        handle.flush()
+        self.handle = handle
+        return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self.acquired:
-            self.path.unlink(missing_ok=True)
-            self.acquired = False
-
-    def _read(self) -> int | None:
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        pid = payload.get("pid")
-        return pid if isinstance(pid, int) and pid > 0 else None
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+            with contextlib.suppress(OSError):
+                self.path.unlink()
 
 
 def _fetch_or_cached_info(
@@ -281,6 +271,161 @@ class ArchiverRunner:
         self.logger.info("State counts: %s", counts)
         return report
 
+    def download(self, options: RunOptions | None = None) -> RunReport:
+        """Download and build many videos without uploading anything."""
+        options = options or RunOptions()
+        if not self.config.permission_acknowledged:
+            raise ArchiverError(
+                "The creator's written permission has not been acknowledged in the config"
+            )
+        report = RunReport()
+        started = time.monotonic()
+        deadline = started + self.config.session_minutes * 60
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
+            store.reset_stale()
+            if options.discover:
+                try:
+                    self._discover(store, report)
+                except EnumerationError as exc:
+                    if not store.list_all():
+                        raise
+                    self.logger.warning("Discovery failed; using existing state: %s", exc)
+            records = [
+                record
+                for record in store.candidates(
+                    max_attempts=self.config.max_attempts,
+                    only_ids=options.only_ids or None,
+                )
+                if record.status != STATUS_DOWNLOADED
+            ]
+            if options.limit is not None:
+                records = records[: options.limit]
+            for number, record in enumerate(records, 1):
+                if self._pause_requested():
+                    report.paused = True
+                    break
+                if time.monotonic() >= deadline:
+                    report.session_exhausted = True
+                    break
+                if disk_free_gib(self.config.work_dir) < self.config.min_free_gb:
+                    report.disk_low = True
+                    self.logger.error("Disk is low; run `upload` to free space, then continue")
+                    break
+                self.logger.info("Download %d/%d", number, len(records))
+                report.processed += 1
+                self._resilient(store, None, record.video_id, report)
+                progress("All downloads", number, len(records))
+        report.elapsed_seconds = time.monotonic() - started
+        return report
+
+    def upload(self, options: RunOptions | None = None) -> RunReport:
+        """Upload everything previously fetched by `download`."""
+        options = options or RunOptions()
+        if not self.config.permission_acknowledged:
+            raise ArchiverError(
+                "The creator's written permission has not been acknowledged in the config"
+            )
+        credentials = load_credentials(required=True)
+        assert credentials is not None
+        client = ArchiveOrgClient(self.config, credentials, self.logger)
+        report = RunReport()
+        started = time.monotonic()
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
+            store.reset_stale()
+            wanted = set(options.only_ids)
+            records = [
+                record
+                for record in store.list_all()
+                if record.status == STATUS_DOWNLOADED
+                and (not wanted or record.video_id in wanted)
+            ]
+            if options.limit is not None:
+                records = records[: options.limit]
+            if not records:
+                self.logger.warning("Nothing is waiting for upload; run `download` first")
+                return report
+            if not collection_exists(self.config.collection):
+                raise ArchiverError(f"Collection {self.config.collection!r} does not exist")
+            for number, record in enumerate(records, 1):
+                if self._pause_requested():
+                    report.paused = True
+                    break
+                self.logger.info("Upload %d/%d", number, len(records))
+                report.processed += 1
+                self._resilient(store, client, record.video_id, report, True, options.force)
+                progress("All uploads", number, len(records))
+                current = store.get(record.video_id)
+                if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
+                    # keep it queued so the next `upload` retries it
+                    store.set_status(record.video_id, STATUS_DOWNLOADED, error=current.last_error)
+        report.elapsed_seconds = time.monotonic() - started
+        return report
+
+    def _resilient(
+        self,
+        store: StateStore,
+        client: ArchiveOrgClient | None,
+        video_id: str,
+        report: RunReport,
+        reuse: bool = False,
+        force: bool = False,
+    ) -> None:
+        """Process one video; a failure caused by an outage is retried, not counted."""
+        while True:
+            failed, errors = report.failed, len(report.errors)
+            self._process_record(store, client, video_id, report, reuse, force)
+            if report.failed == failed or is_online():
+                return
+            wait_for_internet(self.logger)
+            report.failed = failed
+            del report.errors[errors:]
+            store.refund_attempt(video_id)
+
+    def compare_all(self, refresh: bool = True) -> list[dict]:
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
+            if refresh:
+                try:
+                    self._discover(store, RunReport())
+                except EnumerationError as exc:
+                    self.logger.warning("Could not refresh the channel list: %s", exc)
+            return compare(self.config, store, self.logger)
+
+    def auto(self, batch: int = 5, interval_minutes: int = 360) -> None:
+        """Run forever: compare, download a batch, upload it, repeat."""
+        load_credentials(required=True)
+        keep_awake()
+        last_reset = last_compare = float("-inf")
+        while not self._pause_requested():
+            idle = True
+            try:
+                wait_for_internet(self.logger)
+                now = time.monotonic()
+                if now - last_reset > 86400:
+                    with StateStore(self.config.database_path) as store:
+                        store.reset_failed()
+                    last_reset = now
+                refresh = now - last_compare > interval_minutes * 60
+                if refresh:
+                    self.compare_all()
+                    last_compare = now
+                self.upload()
+                report = self.download(RunOptions(discover=False, limit=batch))
+                uploaded = self.upload()
+                idle = not (report.downloaded or uploaded.completed)
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                self.logger.exception("Cycle failed; retrying in 5 minutes")
+                time.sleep(300)
+                continue
+            if idle:
+                self.logger.info("Nothing to do; sleeping")
+                for _ in range(interval_minutes):
+                    if self._pause_requested():
+                        break
+                    time.sleep(60)
+        self.logger.warning("Pause marker found; stopping (use `resume` to clear it)")
+
     def verify_all(self, only_ids: tuple[str, ...] = ()) -> VerifyReport:
         credentials = load_credentials(required=True)
         assert credentials is not None
@@ -414,7 +559,7 @@ class ArchiverRunner:
     def _process_record(
         self,
         store: StateStore,
-        client: ArchiveOrgClient,
+        client: ArchiveOrgClient | None,
         video_id: str,
         report: RunReport,
         reuse_cached_info: bool = False,
@@ -434,10 +579,11 @@ class ArchiverRunner:
             )
             plan = build_archive_plan(info)
             captured_at = utc_iso()
-            auxiliary = self.youtube.download_auxiliary(
-                info,
-                self.config.downloads_dir / video_id / "aux",
-            )
+            aux_dir = self.config.downloads_dir / video_id / "aux"
+            if reuse_cached_info and aux_dir.is_dir():
+                auxiliary = _cached_auxiliary(aux_dir)
+            else:
+                auxiliary = self.youtube.download_auxiliary(info, aux_dir)
             bundle = self.builder.build(
                 info,
                 plan,
@@ -455,6 +601,10 @@ class ArchiverRunner:
                 metadata["archive_checksums_sha256"] = checksums.sha256
             metadata["archive_file_count"] = str(len(bundle.artifacts))
             metadata["archive_total_bytes"] = str(bundle.total_size)
+            if client is None:
+                store.set_status(video_id, STATUS_DOWNLOADED, item_id=identifier)
+                report.downloaded += 1
+                return
             store.set_status(video_id, STATUS_PREPARED, item_id=identifier)
             store.set_status(video_id, STATUS_UPLOADING, item_id=identifier)
             result = client.archive_bundle(bundle, metadata, force=force)
@@ -530,23 +680,13 @@ def _duration_int(info: dict[str, Any]) -> int | None:
     return result if result >= 0 else None
 
 
-def _lock_is_recent(path: Path, max_age_seconds: float = 60.0) -> bool:
-    try:
-        return time.time() - path.stat().st_mtime < max_age_seconds
-    except OSError:
-        return False
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+def _cached_auxiliary(directory: Path) -> AuxiliaryFiles:
+    thumbnail = directory / "thumbnail.jpg"
+    return AuxiliaryFiles(
+        thumbnail=thumbnail if thumbnail.is_file() else None,
+        subtitles=tuple(sorted(directory.glob("captions-*"))),
+        warnings=(),
+    )
 
 
 def _format_elapsed(seconds: float) -> str:

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import DependencyError, MediaError
+from .net import NO_WINDOW
 from .utils import human_duration
 
 FFMPEG_CODEC_NAMES = {
@@ -48,10 +49,10 @@ def tool_versions() -> dict[str, str]:
     ffmpeg = require_binary("ffmpeg")
     ffprobe = require_binary("ffprobe")
     ffmpeg_result = subprocess.run(
-        [ffmpeg, "-version"], capture_output=True, text=True, check=False
+        [ffmpeg, "-version"], capture_output=True, text=True, check=False, creationflags=NO_WINDOW
     )
     ffprobe_result = subprocess.run(
-        [ffprobe, "-version"], capture_output=True, text=True, check=False
+        [ffprobe, "-version"], capture_output=True, text=True, check=False, creationflags=NO_WINDOW
     )
     if ffmpeg_result.returncode != 0 or ffprobe_result.returncode != 0:
         raise DependencyError("ffmpeg or ffprobe could not be executed")
@@ -78,7 +79,7 @@ def probe_media(path: Path, *, require_video: bool = True) -> MediaInfo:
         ],
         capture_output=True,
         text=True,
-        check=False,
+        check=False, creationflags=NO_WINDOW,
         timeout=300,
     )
     if result.returncode != 0:
@@ -262,7 +263,7 @@ def mux_rendition(
         args,
         capture_output=True,
         text=True,
-        check=False,
+        check=False, creationflags=NO_WINDOW,
         timeout=7200,
     )
     if result.returncode != 0:

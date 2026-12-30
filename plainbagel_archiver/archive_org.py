@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -153,6 +154,7 @@ class ArchiveOrgClient:
                 checksum=True,
                 verify=True,
                 queue_derive=False,
+                verbose=bool(sys.stderr and sys.stderr.isatty()),  # upload progress bars
                 retries=self.config.upload_retries,
                 retries_sleep=self.config.upload_retries_sleep,
                 request_kwargs={"timeout": self.config.upload_timeout_seconds},

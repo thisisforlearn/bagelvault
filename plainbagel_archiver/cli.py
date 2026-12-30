@@ -61,6 +61,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="YouTube video ID to build; repeatable",
     )
 
+    for name, help_text in (
+        ("download", "Download many videos now, upload later"),
+        ("upload", "Upload all downloaded videos"),
+    ):
+        batch = subparsers.add_parser(name, help=help_text)
+        batch.add_argument("--limit", type=int, help="Process at most this many videos")
+        batch.add_argument("--only-id", action="append", default=[], metavar="VIDEO_ID")
+        if name == "download":
+            batch.add_argument("--skip-discover", action="store_false", dest="discover")
+            batch.add_argument("--cookies", type=Path, help="yt-dlp cookies file")
+            batch.add_argument("--session-minutes", type=int)
+        else:
+            batch.add_argument("--force", action="store_true")
+            batch.add_argument("--no-cleanup", action="store_false", dest="cleanup")
+
+    subparsers.add_parser("compare", help="Compare channel, local folder and archive.org")
+    auto = subparsers.add_parser("auto", help="Run unattended until paused")
+    auto.add_argument("--batch", type=int, default=5, help="Videos per cycle")
+    auto.add_argument("--interval", type=int, default=360, help="Minutes between channel checks")
+
     run = subparsers.add_parser("run", help="Archive pending public videos")
     run.add_argument("--limit", type=int, help="Process at most this many candidates")
     run.add_argument(
@@ -149,6 +169,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # pythonw.exe (background task) has no console streams
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    for stream in (sys.stdout, sys.stderr):
+        # Windows consoles/pipes may not be able to print every video title
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -179,6 +208,34 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "build":
             return _build_local_previews(config, logger, args)
+        if args.command in ("download", "upload"):
+            runner = ArchiverRunner(config, logger)
+            options = RunOptions(
+                discover=getattr(args, "discover", False),
+                limit=args.limit,
+                only_ids=tuple(args.only_id),
+                force=getattr(args, "force", False),
+            )
+            report = getattr(runner, args.command)(options)
+            done = report.downloaded if args.command == "download" else report.completed
+            print(
+                f"{args.command}ed={done} skipped={report.skipped} failed={report.failed} "
+                f"disk_low={report.disk_low}"
+            )
+            return 1 if report.failed else 0
+        if args.command == "compare":
+            rows = ArchiverRunner(config, logger).compare_all()
+            counts: dict[str, int] = {}
+            for row in rows:
+                key = f"local={row['local']} archive={row['archive']}"
+                counts[key] = counts.get(key, 0) + 1
+            for key, count in sorted(counts.items()):
+                print(f"{count:5d}  {key}")
+            print(f"Full list: {config.state_dir / 'compare.csv'}")
+            return 0
+        if args.command == "auto":
+            ArchiverRunner(config, logger).auto(args.batch, args.interval)
+            return 0
         if args.command == "run":
             options = RunOptions(
                 discover=args.discover,

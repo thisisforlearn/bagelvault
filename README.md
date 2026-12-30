@@ -138,6 +138,31 @@ Active livestreams and upcoming premieres are recorded and deferred, then retrie
 on a later run. Private, members-only, and otherwise unavailable videos are not
 downloaded. The tool does not bypass DRM, paywalls, or private access.
 
+## Windows quick start
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+.\.venv\Scripts\Activate.ps1
+python -m plainbagel_archiver download --limit 10
+$env:IA_ACCESS_KEY="your-access-key"
+$env:IA_SECRET_KEY="your-secret-key"
+python -m plainbagel_archiver upload
+```
+
+## Batch mode
+
+`download` fetches and builds bundles without uploading (no archive.org keys
+needed). `upload` sends everything waiting. Both accept `--limit` and `--only-id`.
+Downloads stop when free disk drops below `min_free_gb`; upload, then continue.
+
+## Unattended mode
+
+- `compare` checks the channel, your folder (SHA-256) and archive.org (SHA-1)
+  and writes `work/state/compare.csv`.
+- `auto` repeats compare, download and upload, and waits out internet outages.
+- `background.ps1` starts `auto` hidden at logon; `-Remove` undoes it.
+- `pause` stops it after the current step; `resume` clears that.
+
 ## Configuration
 
 See `config.toml`. Defaults:

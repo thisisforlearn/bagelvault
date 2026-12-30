@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from .errors import (
     VideoUpcomingError,
 )
 from .logging_utils import redact
+from .net import NO_WINDOW, progress
 from .utils import atomic_write_bytes, utc_iso
 
 WATCH_URL = "https://www.youtube.com/watch?v={video_id}"
@@ -268,7 +270,10 @@ class YtDlpClient:
             "--no-write-subs",
             "--no-write-auto-subs",
             "--no-write-thumbnail",
-            "--no-progress",
+            "--newline",
+            "--progress",
+            "--progress-template",
+            "download:PB %(progress._percent_str)s",
             "-f",
             format_id,
             "-o",
@@ -276,7 +281,7 @@ class YtDlpClient:
             url,
         ]
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
-        result = self._run(args)
+        result = self._run_with_progress(args, output_path.name)
         if result.returncode != 0:
             raise DownloadError(
                 f"yt-dlp failed for {video_id} format {format_id}: "
@@ -368,6 +373,7 @@ class YtDlpClient:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=NO_WINDOW,
         )
         if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
             return None
@@ -466,6 +472,7 @@ class YtDlpClient:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=NO_WINDOW,
             )
         except OSError as exc:
             raise EnumerationError(f"Could not start yt-dlp: {exc}") from exc
@@ -486,6 +493,29 @@ class YtDlpClient:
             for line in stderr.splitlines()[-8:]:
                 self.logger.debug("yt-dlp: %s", redact(line, self._secrets()))
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+    def _run_with_progress(self, args: list[str], label: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors:
+            process = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+            )
+            try:
+                for line in process.stdout:
+                    match = re.match(r"PB\s+([\d.]+)%", line)
+                    if match:
+                        progress(label, float(match.group(1)), 100)
+                process.wait()
+            except BaseException:
+                process.kill()
+                raise
+            errors.seek(0)
+            return subprocess.CompletedProcess(args, process.returncode, "", errors.read())
 
     def _secrets(self) -> list[str]:
         return [os.environ.get(name, "") for name in ("IA_ACCESS_KEY", "IA_SECRET_KEY")]
