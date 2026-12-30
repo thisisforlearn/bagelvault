@@ -9,7 +9,12 @@ import os
 import pytest
 
 from bagelvault.archive_org import RemoteState
-from bagelvault.errors import ArchiverError, LockError, YouTubeBlockedError
+from bagelvault.errors import (
+    ArchiveOverloadedError,
+    ArchiverError,
+    LockError,
+    YouTubeBlockedError,
+)
 from bagelvault.runner import (
     ArchiverRunner,
     RunLock,
@@ -228,3 +233,78 @@ def test_download_loop_stops_at_blocked_video(app_config, tmp_path, monkeypatch)
         second = check.get("BBBBBBBBBBB")
         assert second.status == "pending"
         assert second.attempts == 0
+
+
+def test_overloaded_preserves_downloaded_and_refunds(app_config, tmp_path, monkeypatch) -> None:
+    from bagelvault.state import STATUS_DOWNLOADED
+
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    store.open()
+    try:
+        store.upsert_many([DiscoveredVideo("AbC_-123xyZ", "u", "A")])
+        store.set_status("AbC_-123xyZ", STATUS_DOWNLOADED)
+
+        def _overloaded(video_id):
+            raise ArchiveOverloadedError("s3 is overloaded")
+
+        monkeypatch.setattr(runner.youtube, "fetch_video_info", _overloaded)
+        report = RunReport()
+        runner._process_record(store, None, "AbC_-123xyZ", report)
+        record = store.get("AbC_-123xyZ")
+        assert report.overloaded is True
+        assert report.failed == 0
+        assert record.status == STATUS_DOWNLOADED
+        assert record.attempts == 0
+    finally:
+        store.close()
+
+
+def test_resilient_backoff_retries_after_overload(app_config, tmp_path, monkeypatch) -> None:
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = _prepared_store(tmp_path)
+    waits: list[int] = []
+    calls = {"n": 0}
+
+    def _fake_process(store_, client, video_id, report, reuse=False, force=False, deadline=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            report.overloaded = True
+        else:
+            report.downloaded += 1
+
+    monkeypatch.setattr(runner, "_process_record", _fake_process)
+    monkeypatch.setattr(runner, "_sleep_or_pause", lambda seconds: waits.append(seconds) or True)
+    try:
+        report = RunReport()
+        runner._resilient(store, None, "AbC_-123xyZ", report)
+        assert calls["n"] == 2
+        assert waits == [60]
+        assert report.overloaded is False
+        assert report.downloaded == 1
+    finally:
+        store.close()
+
+
+def test_resilient_gives_up_after_max_overload_retries(app_config, tmp_path, monkeypatch) -> None:
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = _prepared_store(tmp_path)
+    waits: list[int] = []
+
+    def _always_overloaded(
+        store_, client, video_id, report, reuse=False, force=False, deadline=None
+    ):
+        report.overloaded = True
+
+    monkeypatch.setattr(runner, "_process_record", _always_overloaded)
+    monkeypatch.setattr(runner, "_sleep_or_pause", lambda seconds: waits.append(seconds) or True)
+    try:
+        store.close()
+        store.open()
+        report = RunReport()
+        runner._resilient(store, None, "AbC_-123xyZ", report)
+        assert waits == [60, 120, 240, 300]
+        assert report.overloaded is True
+        assert report.failed == 0
+    finally:
+        store.close()

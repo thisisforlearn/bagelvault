@@ -62,6 +62,14 @@ class UploadVerificationError(UploadError):
     pass
 
 
+class ArchiveOverloadedError(UploadError):
+    """archive.org S3 is overloaded/rate-limiting (session-wide).
+
+    Not a per-item failure: callers back off and retry later instead of
+    counting an attempt or moving on to hammer the next item.
+    """
+
+
 class StateError(ArchiverError):
     pass
 

@@ -267,11 +267,11 @@ def main(argv: list[str] | None = None) -> int:
             done = report.downloaded if args.command == "download" else report.completed
             print(
                 f"{args.command}ed={done} skipped={report.skipped} failed={report.failed} "
-                f"blocked={report.blocked} "
+                f"blocked={report.blocked} overloaded={report.overloaded} "
                 f"paused={report.paused} session_exhausted={report.session_exhausted} "
                 f"disk_low={report.disk_low}"
             )
-            return 1 if (report.failed or report.blocked) else 0
+            return 1 if (report.failed or report.blocked or report.overloaded) else 0
         if args.command == "compare":
             rows = ArchiverRunner(config, logger).compare_all()
             counts: dict[str, int] = {}
@@ -301,11 +301,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"processed={report.processed} complete={report.completed} "
                     f"skipped={report.skipped} failed={report.failed} blocked={report.blocked} "
+                    f"overloaded={report.overloaded} "
                     f"live={report.live} upcoming={report.upcoming} "
                     f"unavailable={report.unavailable} paused={report.paused} "
                     f"session_exhausted={report.session_exhausted}"
                 )
-            return 1 if (report.failed or report.blocked) else 0
+            return 1 if (report.failed or report.blocked or report.overloaded) else 0
         if args.command == "verify":
             report = ArchiverRunner(config, logger).verify_all(tuple(args.only_id))
             if args.as_json:

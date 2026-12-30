@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .archive_org import ArchiveOrgClient, collection_exists
+from .archive_org import ARCHIVE_OVERLOADED_HELP, ArchiveOrgClient, collection_exists
 from .artifacts import (
     BundleBuilder,
     build_item_metadata_for_bundle,
@@ -21,6 +21,7 @@ from .artifacts import (
 from .compare import compare
 from .config import AppConfig, load_credentials
 from .errors import (
+    ArchiveOverloadedError,
     ArchiverError,
     EnumerationError,
     ItemCollisionError,
@@ -53,6 +54,10 @@ from .utils import (
     utc_iso,
 )
 from .youtube import BLOCKED_HELP, AuxiliaryFiles, ChannelSnapshot, YtDlpClient
+
+OVERLOAD_MAX_RETRIES = 4
+OVERLOAD_BASE_SECONDS = 60
+OVERLOAD_MAX_SECONDS = 300
 
 SUSPECT_STATUSES = {
     STATUS_PREPARED,
@@ -87,6 +92,7 @@ class RunReport:
     session_exhausted: bool = False
     disk_low: bool = False
     blocked: bool = False
+    overloaded: bool = False
     elapsed_seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
 
@@ -278,7 +284,7 @@ class ArchiverRunner:
                     deadline,
                 )
                 progress("Batch (run)", number, len(records), self.logger)
-                if self._stop_if_blocked(report):
+                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
                     break
                 if number < len(records) and not self._pace(report):
                     break
@@ -288,7 +294,7 @@ class ArchiverRunner:
         report.elapsed_seconds = time.monotonic() - started
         self.logger.info(
             "Session finished in %s: processed=%d complete=%d skipped=%d failed=%d live=%d "
-            "upcoming=%d unavailable=%d paused=%s session_exhausted=%s blocked=%s",
+            "upcoming=%d unavailable=%d paused=%s session_exhausted=%s blocked=%s overloaded=%s",
             _format_elapsed(report.elapsed_seconds),
             report.processed,
             report.completed,
@@ -300,6 +306,7 @@ class ArchiverRunner:
             report.paused,
             report.session_exhausted,
             report.blocked,
+            report.overloaded,
         )
         self.logger.info("State counts: %s", counts)
         return report
@@ -363,7 +370,7 @@ class ArchiverRunner:
                 report.processed += 1
                 self._resilient(store, None, record.video_id, report, deadline=deadline)
                 progress("All downloads", number, len(records), self.logger)
-                if self._stop_if_blocked(report):
+                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
                     break
                 if number < len(records) and not self._pace(report):
                     break
@@ -426,7 +433,7 @@ class ArchiverRunner:
                     store, client, record.video_id, report, True, options.force, deadline
                 )
                 progress("All uploads", number, len(records), self.logger)
-                if self._stop_if_blocked(report):
+                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
                     break
                 current = store.get(record.video_id)
                 if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
@@ -468,6 +475,7 @@ class ArchiverRunner:
         the batch forever. Later retries reuse cached metadata/aux files.
         """
         outage_retries = 0
+        overload_retries = 0
         max_outage_retries = max(6, self.config.max_attempts * 2)
         while True:
             if self._pause_requested():
@@ -478,6 +486,34 @@ class ArchiverRunner:
                 return
             failed, errors = report.failed, len(report.errors)
             self._process_record(store, client, video_id, report, reuse, force, deadline)
+            if report.overloaded:
+                if overload_retries >= OVERLOAD_MAX_RETRIES:
+                    self.logger.error(
+                        "archive.org still overloaded after %d backoff retries for %s; "
+                        "stopping this batch (attempt not counted)",
+                        overload_retries,
+                        video_id,
+                    )
+                    return
+                overload_retries += 1
+                wait = min(
+                    OVERLOAD_BASE_SECONDS * 2 ** (overload_retries - 1), OVERLOAD_MAX_SECONDS
+                )
+                self.logger.warning(
+                    "archive.org overloaded; waiting %ds before retrying %s "
+                    "(attempt not counted, retry %d/%d), already-uploaded files "
+                    "will be skipped on resume",
+                    wait,
+                    video_id,
+                    overload_retries,
+                    OVERLOAD_MAX_RETRIES,
+                )
+                if not self._sleep_or_pause(wait):
+                    report.overloaded = False
+                    report.paused = True
+                    return
+                report.overloaded = False
+                continue
             if report.blocked:
                 return  # session-wide auth block; batch loop stops on this
             if report.failed == failed:
@@ -528,6 +564,12 @@ class ArchiverRunner:
         if not report.blocked:
             return False
         self.logger.error(BLOCKED_HELP)
+        return True
+
+    def _stop_if_overloaded(self, report: RunReport) -> bool:
+        if not report.overloaded:
+            return False
+        self.logger.error(ARCHIVE_OVERLOADED_HELP)
         return True
 
     def _pace(self, report: RunReport) -> bool:
@@ -623,7 +665,7 @@ class ArchiverRunner:
                 first_upload = self.upload()
                 if self._pause_requested():
                     break
-                if first_upload.blocked:
+                if first_upload.blocked or first_upload.overloaded:
                     blocked_stop = True
                     break
                 report = self.download(RunOptions(discover=False, limit=batch))
@@ -631,9 +673,10 @@ class ArchiverRunner:
                     break
                 uploaded = self.upload()
                 idle = not (report.downloaded or uploaded.completed)
-                if report.blocked or uploaded.blocked:
+                if report.blocked or uploaded.blocked or report.overloaded or uploaded.overloaded:
                     # Already-downloaded bundles above still got uploaded;
-                    # downloading more needs operator cookies. Stop cleanly.
+                    # more work needs operator cookies or archive.org S3
+                    # capacity. Stop cleanly.
                     blocked_stop = True
                     break
             except KeyboardInterrupt:
@@ -651,7 +694,7 @@ class ArchiverRunner:
                 if not self._sleep_or_pause(interval_minutes * 60):
                     break
         if blocked_stop:
-            self.logger.error("Stopped: YouTube session blocked (see fix above)")
+            self.logger.error("Stopped: session blocked or overloaded (see fix above)")
         elif self._pause_requested():
             self.logger.warning("Pause marker found; stopping (use `resume` to clear it)")
         return blocked_stop
@@ -939,6 +982,19 @@ class ArchiverRunner:
             self._safe_set_status(store, video_id, restore, str(exc), item_id)
             report.blocked = True
             self.logger.error("YouTube blocked for %s; stopping batch", video_id)
+        except ArchiveOverloadedError as exc:
+            # archive.org S3 overload is environmental, not this item's
+            # fault: refund the attempt, preserve a ready status, and let
+            # _resilient back off and retry instead of failing the item.
+            store.refund_attempt(video_id)
+            restore = (
+                prior_status
+                if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_INTERRUPTED)
+                else STATUS_PENDING
+            )
+            self._safe_set_status(store, video_id, restore, str(exc), item_id)
+            report.overloaded = True
+            self.logger.error("archive.org overloaded during %s; backing off", video_id)
         except KeyboardInterrupt:
             store.refund_attempt(video_id)  # an interruption is not a failure
             try:

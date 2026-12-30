@@ -47,7 +47,7 @@ socket_timeout = 30
 concurrent_fragments = 4
 subtitle_languages = "en.*"
 
-upload_retries = 8
+upload_retries = 3
 upload_retries_sleep = 30
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600

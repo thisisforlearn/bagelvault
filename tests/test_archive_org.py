@@ -15,10 +15,11 @@ from bagelvault.archive_org import (
     _clean_metadata,
     _file_size,
     _metadata_first,
+    is_archive_overloaded,
 )
 from bagelvault.artifacts import Artifact
 from bagelvault.config import ArchiveCredentials
-from bagelvault.errors import ItemCollisionError, UploadVerificationError
+from bagelvault.errors import ArchiveOverloadedError, ItemCollisionError, UploadVerificationError
 from bagelvault.utils import sha256_file
 
 
@@ -39,6 +40,73 @@ class FakeItem:
     def modify_metadata(self, metadata, **kwargs):
         self.modified = metadata
         return None
+
+
+def test_archive_overloaded_detection() -> None:
+    assert is_archive_overloaded(
+        "error uploading x.mp4: Please reduce your request rate. "
+        "- total_tasks_queued exceeds global_limit"
+    )
+    assert is_archive_overloaded("warning: s3 is overloaded, sleeping")
+    assert not is_archive_overloaded("HTTP Error 404: Not Found")
+    assert not is_archive_overloaded("authentication failed")
+
+
+def _bundle_for(tmp_path, name="video.mp4"):
+    payload = tmp_path / name
+    payload.write_bytes(b"payload")
+    checksum_path = tmp_path / "SHA256SUMS"
+    checksum_path.write_text(f"{sha256_file(payload)}  {name}\n", encoding="utf-8")
+    manifest_path = tmp_path / "archive-manifest.json"
+    manifest_path.write_text("{}", encoding="utf-8")
+    artifacts = (
+        Artifact(payload, name, "video", sha256_file(payload), payload.stat().st_size, "video"),
+        Artifact(
+            checksum_path,
+            "SHA256SUMS",
+            "checksums",
+            sha256_file(checksum_path),
+            checksum_path.stat().st_size,
+            "checksums",
+        ),
+        Artifact(
+            manifest_path,
+            "archive-manifest.json",
+            "manifest",
+            sha256_file(manifest_path),
+            manifest_path.stat().st_size,
+            "manifest",
+        ),
+    )
+    return SimpleNamespace(
+        video_id="AbC_-123xyZ",
+        identifier="theplainbagel-AbC_-123xyZ",
+        total_size=sum(item.size for item in artifacts),
+        artifacts=artifacts,
+        checksum_artifact=artifacts[1],
+        manifest_artifact=artifacts[2],
+    )
+
+
+def test_archive_bundle_overload_raises_overloaded_error(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = FakeUploadItem(bundle.identifier)
+
+    def _upload(files, metadata, **kwargs):
+        raise RuntimeError(
+            "error uploading video.mp4: Please reduce your request rate. "
+            "- total_tasks_queued exceeds global_limit"
+        )
+
+    fake.upload = _upload
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    with pytest.raises(ArchiveOverloadedError, match="overloaded"):
+        client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
 
 
 def test_metadata_helpers() -> None:

@@ -17,13 +17,39 @@ import requests
 
 from .artifacts import ArchiveBundle
 from .config import AppConfig, ArchiveCredentials
-from .errors import ItemCollisionError, UploadError, UploadVerificationError
+from .errors import (
+    ArchiveOverloadedError,
+    ItemCollisionError,
+    UploadError,
+    UploadVerificationError,
+)
 from .logging_utils import redact
 from .utils import human_bytes, utc_iso
 
 SCRIPT_URL = "https://archive.org/download/{identifier}/{name}"
 METADATA_URL = "https://archive.org/metadata/{identifier}"
 DEFAULT_REQUEST_TIMEOUT = 120
+
+# archive.org S3 overload/rate-limit markers (2026-12-30 field failure:
+# every file retried 8x30s, re-uploading whole files, then the video was
+# marked failed and the next video hammered immediately).
+OVERLOAD_MARKERS = (
+    "total_tasks_queued exceeds global_limit",
+    "please reduce your request rate",
+    "s3 is overloaded",
+    "too many requests",
+)
+
+ARCHIVE_OVERLOADED_HELP = (
+    "archive.org is overloaded / rate-limiting uploads (S3 queue full). "
+    "Backing off before retrying; already-uploaded files are skipped on "
+    "resume and backoff retries do not count as item failures."
+)
+
+
+def is_archive_overloaded(text: object) -> bool:
+    lowered = str(text).lower()
+    return any(marker in lowered for marker in OVERLOAD_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -194,12 +220,21 @@ class ArchiveOrgClient:
                     verify=True,
                     queue_derive=False,
                     verbose=bool(sys.stderr and sys.stderr.isatty()),  # upload progress bars
-                    retries=self.config.upload_retries,
+                    # Cap library retries: each one re-uploads the whole
+                    # file, so under S3 overload 8 retries just hammer
+                    # harder. Persistent overload is handled by the
+                    # runner's exponential backoff instead.
+                    retries=min(self.config.upload_retries, 3),
                     retries_sleep=self.config.upload_retries_sleep,
                     request_kwargs={"timeout": self.config.upload_timeout_seconds},
                 )
                 responses = list(uploaded)
             except Exception as exc:
+                if is_archive_overloaded(exc):
+                    raise ArchiveOverloadedError(
+                        f"{ARCHIVE_OVERLOADED_HELP} archive.org upload failed for "
+                        f"{bundle.identifier}: {self._redact(exc)}"
+                    ) from exc
                 raise UploadError(
                     f"archive.org upload failed for {bundle.identifier}: {self._redact(exc)}"
                 ) from exc
@@ -207,6 +242,14 @@ class ArchiveOrgClient:
                 1 for response in responses if getattr(response, "status_code", 200) in (200, 201)
             )
             if uploaded_files != len(files):
+                if any(
+                    getattr(response, "status_code", None) in (429, 503) for response in responses
+                ):
+                    raise ArchiveOverloadedError(
+                        f"{ARCHIVE_OVERLOADED_HELP} archive.org upload for "
+                        f"{bundle.identifier} was rate-limited "
+                        f"({uploaded_files}/{len(files)} files accepted)"
+                    )
                 raise UploadError(
                     f"archive.org accepted only {uploaded_files}/{len(files)} files "
                     f"for {bundle.identifier}; refusing to mark a partial upload complete"
@@ -677,6 +720,11 @@ class ArchiveOrgClient:
                 if _is_auth_error(exc):
                     raise UploadError(
                         f"archive.org authentication failed while trying to {label}: "
+                        f"{self._redact(exc)}"
+                    ) from exc
+                if is_archive_overloaded(exc):
+                    raise ArchiveOverloadedError(
+                        f"{ARCHIVE_OVERLOADED_HELP} archive.org failed to {label}: "
                         f"{self._redact(exc)}"
                     ) from exc
                 if attempt >= 3:
