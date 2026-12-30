@@ -20,6 +20,7 @@ from .config import AppConfig, ArchiveCredentials
 from .errors import (
     ArchiveOverloadedError,
     ItemCollisionError,
+    RemoteIndexingPendingError,
     UploadError,
     UploadVerificationError,
 )
@@ -227,8 +228,69 @@ class ArchiveOrgClient:
             )
 
         item = self._wait_for_owned_item(bundle.identifier, bundle.video_id)
-        remote_files = self._wait_for_remote_files(item, bundle)
-        self._verify_remote_checksums(item, bundle)
+        # Short grace only: if the listing hasn't caught up, park as
+        # prepared (RemoteIndexingPendingError) and let the caller move on
+        # to the next item instead of blocking on indexing. Verification
+        # finishes later via finish_prepared_bundle — no files re-sent.
+        grace = min(60, max(self.config.verify_poll_seconds * 3, 1))
+        remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=grace)
+        self._verify_or_pending(item, bundle)
+        return self._finalize_bundle(item, bundle, upload_metadata, remote_files, uploaded_files)
+
+    def finish_prepared_bundle(
+        self, bundle: ArchiveBundle, metadata: dict[str, Any]
+    ) -> ArchiveResult:
+        """Verify + finalize an item whose files were uploaded in an earlier
+        pass (local status prepared). Waits properly for the remote
+        listing; raises RemoteIndexingPendingError if it still lags."""
+        self._validate_bundle(bundle)
+        item = self._retry(
+            "read item metadata",
+            lambda: self._get_item(
+                bundle.identifier,
+                config=self._ia_config,
+                request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT},
+            ),
+        )
+        if not item.exists:
+            return self.archive_bundle(bundle, metadata)
+        self._assert_owned_item(item, bundle)
+        upload_metadata = _clean_metadata({**metadata, "archive_status": "uploading"})
+        wait_timeout = max(self.config.verify_timeout_seconds, 600)
+        remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=wait_timeout)
+        self._verify_or_pending(item, bundle)
+        if _metadata_first((item.metadata or {}).get("archive_status")) == "complete":
+            return ArchiveResult(
+                identifier=bundle.identifier,
+                item_url=self.item_url(bundle.identifier),
+                status="already_complete",
+                uploaded_files=0,
+                remote_files=remote_files,
+                total_size=bundle.total_size,
+                manifest_sha256=(
+                    bundle.manifest_artifact.sha256 if bundle.manifest_artifact else None
+                ),
+            )
+        return self._finalize_bundle(item, bundle, upload_metadata, remote_files, 0)
+
+    def _verify_or_pending(self, item: Any, bundle: ArchiveBundle) -> None:
+        try:
+            self._verify_remote_checksums(item, bundle)
+        except UploadVerificationError as exc:
+            if "Could not download remote" in str(exc):
+                raise RemoteIndexingPendingError(
+                    f"Checksum files not readable yet for {bundle.identifier}: {exc}"
+                ) from exc
+            raise
+
+    def _finalize_bundle(
+        self,
+        item: Any,
+        bundle: ArchiveBundle,
+        upload_metadata: dict[str, Any],
+        remote_files: int,
+        uploaded_files: int,
+    ) -> ArchiveResult:
         self._modify_metadata(
             item,
             {
@@ -237,7 +299,6 @@ class ArchiveOrgClient:
                 "archive_uploaded_at": utc_iso(),
             },
         )
-
         self.logger.info("Requesting archive.org derive for %s", bundle.identifier)
         self._retry("request derive", lambda: item.derive(priority=0))
         complete_metadata = {
@@ -602,12 +663,12 @@ class ArchiveOrgClient:
         if _metadata_first(metadata.get("archive_status")) != "complete":
             return False
         try:
-            # IA indexing/metadata propagation routinely exceeds 30s; use the
-            # full configured verify window before declaring "needs repair".
-            self._wait_for_remote_files(
-                item, bundle, timeout_seconds=self.config.verify_timeout_seconds
-            )
+            # Default wait (30-min floor inside _wait_for_expected_files):
+            # IA indexing routinely lags far behind a finished upload.
+            self._wait_for_remote_files(item, bundle)
             self._verify_remote_checksums(item, bundle)
+        except RemoteIndexingPendingError:
+            raise  # listing still catching up; park, don't "repair" by re-upload
         except UploadVerificationError:
             self.logger.warning(
                 "Item %s is marked complete but remote files need repair",
@@ -639,9 +700,15 @@ class ArchiveOrgClient:
         *,
         timeout_seconds: int | None = None,
     ) -> int:
-        deadline = time.monotonic() + (
-            timeout_seconds if timeout_seconds is not None else self.config.verify_timeout_seconds
+        # Floor of 30 min on the default path: under S3 overload the remote
+        # listing routinely lags uploads by far longer than the old 10-min
+        # verify window, which turned successful uploads into failures.
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else max(self.config.verify_timeout_seconds, 1800)
         )
+        deadline = time.monotonic() + effective_timeout
         last_problem = "remote item has not indexed the uploaded files yet"
         while True:
             try:
@@ -666,8 +733,9 @@ class ArchiveOrgClient:
             except Exception as exc:
                 last_problem = f"remote file listing failed: {self._redact(exc)}"
             if time.monotonic() >= deadline:
-                raise UploadVerificationError(
-                    f"Timed out waiting for remote files for {identifier}: {last_problem}"
+                raise RemoteIndexingPendingError(
+                    f"Timed out waiting for remote files for {identifier}: {last_problem} "
+                    "(uploaded files are safe; verification resumes next run)"
                 )
             self.logger.info(
                 "Waiting for archive.org indexing of %s: %s",

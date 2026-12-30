@@ -62,6 +62,14 @@ class UploadVerificationError(UploadError):
     pass
 
 
+class RemoteIndexingPendingError(UploadVerificationError):
+    """Files are uploaded but archive.org's listing has not caught up.
+
+    Not a failure: the item is parked as prepared and verification
+    resumes next run without re-sending any file.
+    """
+
+
 class ArchiveOverloadedError(UploadError):
     """archive.org S3 is overloaded/rate-limiting (session-wide).
 

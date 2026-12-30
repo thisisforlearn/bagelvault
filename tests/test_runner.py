@@ -13,6 +13,7 @@ from bagelvault.errors import (
     ArchiveOverloadedError,
     ArchiverError,
     LockError,
+    RemoteIndexingPendingError,
     YouTubeBlockedError,
 )
 from bagelvault.runner import (
@@ -307,6 +308,51 @@ def test_overloaded_preserves_downloaded_and_refunds(app_config, tmp_path, monke
         assert report.failed == 0
         assert record.status == STATUS_DOWNLOADED
         assert record.attempts == 0
+    finally:
+        store.close()
+
+
+def test_indexing_pending_parks_as_prepared(app_config, tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from bagelvault.state import STATUS_PREPARED
+
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    store.open()
+    try:
+        store.upsert_many([DiscoveredVideo("AbC_-123xyZ", "u", "A")])
+        monkeypatch.setattr(
+            runner,
+            "_fetch_video_info",
+            lambda *a, **k: {"id": "AbC_-123xyZ", "title": "A", "duration": 1},
+        )
+        monkeypatch.setattr(
+            "bagelvault.runner.build_archive_plan",
+            lambda info: SimpleNamespace(warnings=(), renditions=(), master=None),
+        )
+        fake_bundle = SimpleNamespace(
+            identifier="theplainbagel-AbC_-123xyZ",
+            artifacts=(),
+            total_size=0,
+            manifest_artifact=None,
+            checksum_artifact=None,
+            plan=SimpleNamespace(as_dict=dict),
+        )
+        monkeypatch.setattr(runner.builder, "build", lambda *a, **k: fake_bundle)
+        monkeypatch.setattr("bagelvault.runner.build_item_metadata_for_bundle", lambda *a, **k: {})
+
+        def _pending(*a, **k):
+            raise RemoteIndexingPendingError("listing lag")
+
+        client = SimpleNamespace(archive_bundle=_pending)
+        report = RunReport()
+        runner._process_record(store, client, "AbC_-123xyZ", report)
+        record = store.get("AbC_-123xyZ")
+        assert record.status == STATUS_PREPARED
+        assert record.attempts == 0  # refunded
+        assert report.skipped == 1
+        assert report.failed == 0
     finally:
         store.close()
 

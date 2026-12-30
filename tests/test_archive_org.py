@@ -19,7 +19,12 @@ from bagelvault.archive_org import (
 )
 from bagelvault.artifacts import Artifact
 from bagelvault.config import ArchiveCredentials
-from bagelvault.errors import ArchiveOverloadedError, ItemCollisionError, UploadVerificationError
+from bagelvault.errors import (
+    ArchiveOverloadedError,
+    ItemCollisionError,
+    RemoteIndexingPendingError,
+    UploadVerificationError,
+)
 from bagelvault.utils import sha256_file
 
 
@@ -40,6 +45,24 @@ class FakeItem:
     def modify_metadata(self, metadata, **kwargs):
         self.modified = metadata
         return None
+
+
+def test_indexing_timeout_is_pending_not_failure(app_config, logger) -> None:
+    from dataclasses import replace
+
+    client = ArchiveOrgClient(
+        replace(app_config, verify_poll_seconds=0),
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    item = SimpleNamespace(
+        refresh=lambda **kwargs: None,
+        get_files=list,
+    )
+    with pytest.raises(RemoteIndexingPendingError, match="verification resumes"):
+        client._wait_for_expected_files(
+            item, "theplainbagel-AbC_-123xyZ", {"video.mp4": 10}, timeout_seconds=0
+        )
 
 
 def test_archive_overloaded_detection() -> None:
@@ -425,6 +448,60 @@ class TransientFailItem(FakeUploadItem):
             path = Path(name)
             self.files[path.name] = SimpleNamespace(name=path.name, size=path.stat().st_size)
         return [SimpleNamespace(status_code=200) for _ in files]
+
+
+class LaggingListingItem(FakeUploadItem):
+    """Uploads succeed but the remote listing never shows the files."""
+
+    def get_files(self):
+        return []
+
+
+def test_archive_bundle_defers_when_listing_lags(app_config, logger, tmp_path) -> None:
+    from dataclasses import replace
+
+    bundle = _bundle_for(tmp_path)
+    fake = LaggingListingItem(bundle.identifier)
+    client = ArchiveOrgClient(
+        replace(app_config, verify_poll_seconds=0),
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    with pytest.raises(RemoteIndexingPendingError):
+        client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert len(fake.files) == len(bundle.artifacts)  # files were sent; only listing lags
+
+
+def test_finish_prepared_bundle_completes(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = FakeUploadItem(bundle.identifier)
+    fake.exists = True
+    fake.metadata = {
+        "youtube_id": "AbC_-123xyZ",
+        "identifier": bundle.identifier,
+        "archive_status": "uploading",
+    }
+    for artifact in bundle.artifacts:
+        fake.files[artifact.remote_name] = SimpleNamespace(
+            name=artifact.remote_name, size=artifact.size
+        )
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        tmp_path / name
+    ).read_bytes()
+    result = client.finish_prepared_bundle(
+        bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"}
+    )
+    assert result.status == "complete"
+    assert result.uploaded_files == 0  # verify-only pass sent nothing
+    assert fake.derived
+    assert fake.metadata["archive_status"] == "complete"
 
 
 def test_archive_bundle_uploads_and_marks_complete(app_config, logger, tmp_path) -> None:

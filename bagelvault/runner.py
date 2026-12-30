@@ -26,6 +26,7 @@ from .errors import (
     EnumerationError,
     ItemCollisionError,
     LockError,
+    RemoteIndexingPendingError,
     VideoLiveError,
     VideoUnavailableError,
     VideoUpcomingError,
@@ -422,6 +423,10 @@ class ArchiverRunner:
                 for record in store.list_all()
                 if _uploadable(record) and (not wanted or record.video_id in wanted)
             ]
+            # Fresh uploads first; already-uploaded items awaiting remote
+            # verification (prepared) are finalized after, so indexing lag
+            # never blocks the next file upload.
+            records.sort(key=lambda record: 1 if record.status == STATUS_PREPARED else 0)
             if options.limit is not None:
                 records = records[: options.limit]
             if not records:
@@ -1109,7 +1114,12 @@ class ArchiverRunner:
                 return
             store.set_status(video_id, STATUS_PREPARED, item_id=identifier)
             store.set_status(video_id, STATUS_UPLOADING, item_id=identifier)
-            result = client.archive_bundle(bundle, metadata, force=force)
+            if prior_status == STATUS_PREPARED:
+                # Files already sent in an earlier pass; only verify/finalize
+                # remains — never re-enter the upload path for this item.
+                result = client.finish_prepared_bundle(bundle, metadata)
+            else:
+                result = client.archive_bundle(bundle, metadata, force=force)
             store.mark_complete(video_id, identifier)
             report.completed += 1
             self.logger.info(
@@ -1165,6 +1175,19 @@ class ArchiverRunner:
             self._safe_set_status(store, video_id, restore, str(exc), item_id)
             report.overloaded = True
             self.logger.error("archive.org overloaded during %s; backing off", video_id)
+        except RemoteIndexingPendingError as exc:
+            # Uploaded fine; archive.org's listing just hasn't caught up.
+            # Park as prepared (attempt refunded) — the next upload pass
+            # verifies without re-sending a single file.
+            store.refund_attempt(video_id)
+            self._safe_set_status(store, video_id, STATUS_PREPARED, str(exc), item_id)
+            report.skipped += 1
+            self.logger.warning(
+                "Uploaded %s to archive.org; remote listing still catching up, "
+                "verification deferred to next upload run: %s",
+                video_id,
+                exc,
+            )
         except KeyboardInterrupt:
             store.refund_attempt(video_id)  # an interruption is not a failure
             try:

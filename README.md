@@ -337,6 +337,14 @@ python -m bagelvault --config config.local.toml pause
 python -m bagelvault --config config.local.toml resume
 ```
 
+To upload the already-downloaded backlog detached (no window, nothing
+to babysit), use `powershell -ExecutionPolicy Bypass -File .\upload-background.ps1`
+(starts `upload` hidden; `-Stop` stops it). Progress is in
+`work\logs\archiver.log`; check anytime with `status`. If archive.org's
+listing lags behind a finished upload, the item is parked as
+`prepared` and verified on a later pass — no files are re-sent and no
+attempt is counted.
+
 Even easier: `powershell -ExecutionPolicy Bypass -File .\background.ps1`
 starts `auto` hidden at every logon (it asks for your IA keys once, hidden,
 and stores them the same User-env way as Step 6). Remove it with
