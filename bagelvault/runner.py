@@ -32,6 +32,7 @@ from .errors import (
     YouTubeBlockedError,
 )
 from .formats import build_archive_plan
+from .huggingface import HuggingFaceClient
 from .metadata import make_item_identifier
 from .net import check_hosts, is_online, keep_awake, progress, wait_for_internet
 from .state import (
@@ -194,6 +195,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        hf_client = self._make_hf_client()
         keep_awake()
         report = RunReport()
         started = time.monotonic()
@@ -288,6 +290,7 @@ class ArchiverRunner:
                     options.reuse_cached_info,
                     options.force,
                     deadline,
+                    hf_client=hf_client,
                 )
                 progress("Batch (run)", number, len(records), self.logger)
                 if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
@@ -395,6 +398,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        hf_client = self._make_hf_client()
         keep_awake()
         report = RunReport()
         started = time.monotonic()
@@ -437,7 +441,14 @@ class ArchiverRunner:
                 self.logger.info("Upload %d/%d", number, len(records))
                 report.processed += 1
                 self._resilient(
-                    store, client, record.video_id, report, True, options.force, deadline
+                    store,
+                    client,
+                    record.video_id,
+                    report,
+                    True,
+                    options.force,
+                    deadline,
+                    hf_client=hf_client,
                 )
                 progress("All uploads", number, len(records), self.logger)
                 if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
@@ -454,6 +465,82 @@ class ArchiverRunner:
                         self._safe_set_status(
                             store, record.video_id, STATUS_DOWNLOADED, current.last_error
                         )
+        report.elapsed_seconds = time.monotonic() - started
+        return report
+
+    def _make_hf_client(self) -> HuggingFaceClient | None:
+        if not self.config.huggingface_enabled:
+            return None
+        return HuggingFaceClient(self.config, self.logger)
+
+    def hf_upload(self, options: RunOptions | None = None) -> RunReport:
+        """Upload downloaded bundles to Hugging Face only (IA state untouched)."""
+        options = options or RunOptions()
+        if options.limit is not None and options.limit < 1:
+            raise ArchiverError("batch/limit must be at least 1")
+        if not self.config.permission_acknowledged:
+            raise ArchiverError(
+                "The creator's written permission has not been acknowledged in the config"
+            )
+        if not self.config.huggingface_repo_id:
+            raise ArchiverError(
+                "huggingface_repo_id is not set in the config "
+                "(format: owner/dataset-name, e.g. neko-i-am-a-cat/theplainbagel-archive)"
+            )
+        hf_client = HuggingFaceClient(self.config, self.logger)
+        keep_awake()
+        report = RunReport()
+        started = time.monotonic()
+        deadline = started + self.config.session_minutes * 60
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
+            store.reset_stale()
+            self._requeue_missing_bundles(store)
+            wanted = set(options.only_ids)
+
+            def _uploadable(record) -> bool:
+                if record.status in (STATUS_DOWNLOADED, STATUS_PREPARED):
+                    return True
+                if record.status == STATUS_INTERRUPTED:
+                    bundle = self.config.downloads_dir / record.video_id / "bundle"
+                    return (bundle / "source.info.json").is_file()
+                return False
+
+            records = [
+                record
+                for record in store.list_all()
+                if _uploadable(record) and (not wanted or record.video_id in wanted)
+            ]
+            if options.limit is not None:
+                records = records[: options.limit]
+            if not records:
+                self.logger.warning(
+                    "Nothing is waiting for Hugging Face upload; run `download` first"
+                )
+                return report
+            if not self._wait_online(report, deadline):
+                report.elapsed_seconds = time.monotonic() - started
+                return report
+            for number, record in enumerate(records, 1):
+                if self._pause_requested():
+                    report.paused = True
+                    break
+                if not self._wait_online(report, deadline):
+                    break
+                self.logger.info("HF upload %d/%d", number, len(records))
+                report.processed += 1
+                self._resilient(
+                    store,
+                    None,
+                    record.video_id,
+                    report,
+                    True,
+                    False,
+                    deadline,
+                    hf_client=hf_client,
+                )
+                progress("All HF uploads", number, len(records), self.logger)
+                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                    break
         report.elapsed_seconds = time.monotonic() - started
         return report
 
@@ -495,6 +582,7 @@ class ArchiverRunner:
         reuse: bool = False,
         force: bool = False,
         deadline: float | None = None,
+        hf_client: HuggingFaceClient | None = None,
     ) -> None:
         """Process one video; a failure caused by an outage is retried, not counted.
 
@@ -513,7 +601,9 @@ class ArchiverRunner:
                 report.session_exhausted = True
                 return
             failed, errors = report.failed, len(report.errors)
-            self._process_record(store, client, video_id, report, reuse, force, deadline)
+            self._process_record(
+                store, client, video_id, report, reuse, force, deadline, hf_client=hf_client
+            )
             if report.overloaded:
                 if overload_retries >= OVERLOAD_MAX_RETRIES:
                     self.logger.error(
@@ -638,6 +728,21 @@ class ArchiverRunner:
                 report.paused = True
             return False
         return True
+
+    def _restore_prior_status(
+        self,
+        store: StateStore,
+        video_id: str,
+        prior_status: str,
+        error: str | None,
+        item_id: str | None = None,
+    ) -> None:
+        restore = (
+            prior_status
+            if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_INTERRUPTED)
+            else STATUS_PENDING
+        )
+        self._safe_set_status(store, video_id, restore, error, item_id)
 
     def _safe_set_status(
         self, store: StateStore, video_id: str, status: str, error=None, item_id: str | None = None
@@ -909,6 +1014,7 @@ class ArchiverRunner:
         reuse_cached_info: bool = False,
         force: bool = False,
         deadline: float | None = None,
+        hf_client: HuggingFaceClient | None = None,
     ) -> None:
         prior = store.get(video_id)
         prior_status = prior.status if prior else STATUS_PENDING
@@ -939,6 +1045,42 @@ class ArchiverRunner:
                 auxiliary=auxiliary,
             )
             item_id = identifier
+            if hf_client is not None:
+                # Hugging Face first: if it fails, the local bundle and the
+                # prior status are preserved for a later retry (HF resume
+                # skips finished files), and archive.org is not attempted
+                # until both platforms have this item. Overload propagates
+                # to the backoff handler below.
+                try:
+                    sent = hf_client.sync_bundle(bundle)
+                except ArchiveOverloadedError:
+                    raise
+                except Exception as exc:
+                    store.refund_attempt(video_id)
+                    self._restore_prior_status(
+                        store, video_id, prior_status, f"Hugging Face upload failed: {exc}"
+                    )
+                    report.failed += 1
+                    report.errors.append(f"{video_id}: Hugging Face upload failed: {exc}")
+                    self.logger.error(
+                        "Hugging Face upload failed for %s (item kept for retry): %s",
+                        video_id,
+                        exc,
+                    )
+                    return
+                self.logger.info(
+                    "Hugging Face: %d file(s) sent for %s to %s",
+                    sent,
+                    video_id,
+                    hf_client.repo_id,
+                )
+                if client is None:
+                    # HF-only mode: IA state is untouched by design, and
+                    # the attempt is refunded so re-runs stay idempotent.
+                    store.refund_attempt(video_id)
+                    self._restore_prior_status(store, video_id, prior_status, None)
+                    report.downloaded += 1
+                    return
             metadata = build_item_metadata_for_bundle(self.config, info, bundle)
             manifest = bundle.manifest_artifact
             checksums = bundle.checksum_artifact

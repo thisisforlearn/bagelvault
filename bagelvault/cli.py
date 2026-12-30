@@ -110,6 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
             batch.add_argument("--force", action="store_true")
             batch.add_argument("--no-cleanup", action="store_false", dest="cleanup", default=None)
 
+    hf_upload = subparsers.add_parser(
+        "upload-hf", help="Upload downloaded videos to the Hugging Face dataset (second platform)"
+    )
+    hf_upload.add_argument("--limit", type=_positive_int, help="Process at most this many videos")
+    hf_upload.add_argument("--batch", type=_positive_int, help="Alias for --limit (batch size)")
+    hf_upload.add_argument("--only-id", action="append", default=[], metavar="VIDEO_ID")
+
     subparsers.add_parser("compare", help="Compare channel, local folder and archive.org")
     auto = subparsers.add_parser("auto", help="Run unattended until paused")
     auto.add_argument("--batch", type=_positive_int, default=5, help="Videos per cycle")
@@ -255,6 +262,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "build":
             return _build_local_previews(config, logger, args)
+        if args.command == "upload-hf":
+            runner = ArchiverRunner(config, logger)
+            options = RunOptions(
+                limit=_effective_limit(args),
+                only_ids=tuple(args.only_id),
+            )
+            report = runner.hf_upload(options)
+            print(
+                f"hf_uploaded={report.downloaded} skipped={report.skipped} failed={report.failed} "
+                f"blocked={report.blocked} overloaded={report.overloaded} "
+                f"paused={report.paused} session_exhausted={report.session_exhausted} "
+                f"disk_low={report.disk_low}"
+            )
+            return 1 if (report.failed or report.blocked or report.overloaded) else 0
         if args.command in ("download", "upload"):
             runner = ArchiverRunner(config, logger)
             options = RunOptions(
@@ -630,6 +651,17 @@ def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
         add("IA credentials", False, "IA_ACCESS_KEY and IA_SECRET_KEY are not set")
     else:
         add("IA credentials", True, "present (not authenticated during doctor)")
+    if config.huggingface_enabled:
+        hf_token = os.environ.get("HF_TOKEN", "").strip()
+        add(
+            "hugging face",
+            bool(hf_token),
+            "HF_TOKEN present (not authenticated during doctor)"
+            if hf_token
+            else "HF_TOKEN is not set (required when huggingface_enabled = true)",
+        )
+    else:
+        add("hugging face", True, f"disabled (repo: {config.huggingface_repo_id or 'not set'})")
     try:
         exists = collection_exists(config.collection)
         add("collection", exists, f"{config.collection} exists={exists}")

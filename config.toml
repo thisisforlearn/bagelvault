@@ -52,3 +52,9 @@ upload_retries_sleep = 30
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600
 verify_poll_seconds = 20
+
+# Second archive platform: Hugging Face dataset (preservation only).
+# Token comes from the HF_TOKEN environment variable, never this file.
+huggingface_enabled = false
+huggingface_repo_id = ""
+huggingface_private = false

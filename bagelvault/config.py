@@ -62,6 +62,9 @@ KNOWN_KEYS = frozenset(
         "cookies_from_browser",
         "anonymous_first",
         "request_delay_seconds",
+        "huggingface_enabled",
+        "huggingface_repo_id",
+        "huggingface_private",
         "permission_acknowledged",
         "cleanup_after_upload",
         "max_attempts",
@@ -124,6 +127,9 @@ class AppConfig:
     # to the configured cookies only when YouTube blocks anonymous requests.
     anonymous_first: bool = True
     request_delay_seconds: float = 2.0
+    huggingface_enabled: bool = False
+    huggingface_repo_id: str = ""
+    huggingface_private: bool = False
 
     @property
     def state_dir(self) -> Path:
@@ -162,6 +168,9 @@ class AppConfig:
         cookies_from_browser: str | None = None,
         anonymous_first: bool | None = None,
         request_delay_seconds: float | None = None,
+        huggingface_enabled: bool | None = None,
+        huggingface_repo_id: str | None = None,
+        huggingface_private: bool | None = None,
         permission_acknowledged: bool | None = None,
         cleanup_after_upload: bool | None = None,
         session_minutes: int | None = None,
@@ -200,6 +209,12 @@ class AppConfig:
             ):
                 raise ConfigError("request_delay_seconds must be a finite number >= 0")
             changes["request_delay_seconds"] = float(request_delay_seconds)
+        if huggingface_enabled is not None:
+            changes["huggingface_enabled"] = huggingface_enabled
+        if huggingface_repo_id is not None:
+            changes["huggingface_repo_id"] = _validate_hf_repo_id(huggingface_repo_id)
+        if huggingface_private is not None:
+            changes["huggingface_private"] = huggingface_private
         if permission_acknowledged is not None:
             changes["permission_acknowledged"] = permission_acknowledged
         if cleanup_after_upload is not None:
@@ -361,6 +376,15 @@ def load_config(path: Path) -> AppConfig:
         cookies_file = cookies_path
 
     subtitle_languages = text("subtitle_languages", DEFAULT_SUB_LANGS)
+    hf_repo_raw = raw.get("huggingface_repo_id", "")
+    if not isinstance(hf_repo_raw, str):
+        raise ConfigError("huggingface_repo_id must be a string")
+    hf_repo_id = _validate_hf_repo_id(hf_repo_raw.strip())
+    if boolean("huggingface_enabled", False) and not hf_repo_id:
+        raise ConfigError(
+            "huggingface_repo_id is required when huggingface_enabled = true "
+            "(format: owner/dataset-name, e.g. neko-i-am-a-cat/theplainbagel-archive)"
+        )
     config = AppConfig(
         channel_url=channel_url,
         channel_id=channel_id,
@@ -401,8 +425,36 @@ def load_config(path: Path) -> AppConfig:
         cookies_from_browser=cookies_from_browser,
         anonymous_first=boolean("anonymous_first", True),
         request_delay_seconds=number("request_delay_seconds", 2.0),
+        huggingface_enabled=boolean("huggingface_enabled", False),
+        huggingface_repo_id=hf_repo_id,
+        huggingface_private=boolean("huggingface_private", False),
     )
     return config
+
+
+HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _validate_hf_repo_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise ConfigError("huggingface_repo_id must be a string")
+    repo_id = value.strip()
+    if repo_id and not HF_REPO_ID_RE.fullmatch(repo_id):
+        raise ConfigError(
+            f"huggingface_repo_id must look like 'owner/dataset-name' (got {repo_id!r})"
+        )
+    return repo_id
+
+
+def load_hf_token() -> str:
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not token:
+        raise ConfigError(
+            "Hugging Face token is missing. Create a token with write access "
+            "at https://huggingface.co/settings/tokens and set the HF_TOKEN "
+            "environment variable (never commit it)."
+        )
+    return token
 
 
 def validate_cookie_browser(value: object) -> str:

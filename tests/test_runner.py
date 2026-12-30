@@ -317,7 +317,9 @@ def test_resilient_backoff_retries_after_overload(app_config, tmp_path, monkeypa
     waits: list[int] = []
     calls = {"n": 0}
 
-    def _fake_process(store_, client, video_id, report, reuse=False, force=False, deadline=None):
+    def _fake_process(
+        store_, client, video_id, report, reuse=False, force=False, deadline=None, hf_client=None
+    ):
         calls["n"] += 1
         if calls["n"] == 1:
             report.overloaded = True
@@ -343,7 +345,14 @@ def test_resilient_gives_up_after_max_overload_retries(app_config, tmp_path, mon
     waits: list[int] = []
 
     def _always_overloaded(
-        store_, client, video_id, report, reuse=False, force=False, deadline=None
+        store_,
+        client,
+        video_id,
+        report,
+        reuse=False,
+        force=False,
+        deadline=None,
+        hf_client=None,
     ):
         report.overloaded = True
 

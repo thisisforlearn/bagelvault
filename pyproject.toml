@@ -13,6 +13,7 @@ license = { text = "GNU General Public License v3 or later" }
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+  "huggingface_hub>=0.24,<1",
   "internetarchive>=5.12,<6",
   "requests>=2.31,<3",
   "tomli>=2; python_version < '3.11'",

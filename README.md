@@ -395,6 +395,42 @@ Resume guarantees:
   contacting YouTube again. A `downloaded` record whose local bundle was
   deleted by hand is automatically requeued for download.
 
+## Hugging Face (second archive platform)
+
+Bundles can also be mirrored to a Hugging Face **dataset** — a second
+preservation copy, purely for archiving. The dataset card states
+explicitly that this material is not for AI training and must not be
+used to train, fine-tune, or evaluate AI/ML models; copyright remains
+with Richard Coffin / The Plain Bagel under the same non-commercial
+permission as the archive.org copy.
+
+Setup (one time):
+
+```powershell
+# 1. Create a token with write access at https://huggingface.co/settings/tokens
+# 2. Save it in your Windows user environment (like the IA keys in Step 6):
+[Environment]::SetEnvironmentVariable("HF_TOKEN", "hf_...", "User")
+# 3. In config.local.toml set:
+#    huggingface_enabled = true
+#    huggingface_repo_id = "neko-i-am-a-cat/theplainbagel-archive"
+pip install -r requirements.txt
+```
+
+Then either upload the already-downloaded videos to Hugging Face only:
+
+```powershell
+python -m bagelvault --config config.local.toml upload-hf
+```
+
+or enable it for the normal flow — with `huggingface_enabled = true`,
+`run` and `upload` mirror each bundle to Hugging Face first (one folder
+per item, `theplainbagel-<video-id>/…`, dataset card written
+automatically), and only then upload to archive.org. Files already on
+Hugging Face with matching SHA-256 are skipped, landed-despite-error
+files are never re-sent, and rate limiting uses the same backoff as
+archive.org overloads. `upload-hf` never changes archive.org state, so
+it is safe to run before, after, or instead of `upload`.
+
 ## Long runs: internet outages and progress
 
 Built for runs that last hours:
