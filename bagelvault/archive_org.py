@@ -38,6 +38,15 @@ OVERLOAD_MARKERS = (
     "please reduce your request rate",
     "s3 is overloaded",
     "too many requests",
+    # Transport failures against IA S3 (field: SSLEOFError mid-PUT at 93%
+    # and at 2%): at 1 MiB/s the connection dies, and retrying the whole
+    # batch immediately just burns another attempt. Back off instead.
+    "max retries exceeded",
+    "sslerror",
+    "eof occurred in violation of protocol",
+    "connection reset by peer",
+    "remote disconnected",
+    "connection aborted",
 )
 
 ARCHIVE_OVERLOADED_HELP = (
@@ -271,6 +280,12 @@ class ArchiveOrgClient:
         overload raises ArchiveOverloadedError for the runner's backoff,
         whose resume pass then skips everything already remote.
         """
+        # Listing lag: a file uploaded by a previous attempt may only
+        # become visible some minutes later (S3 commit backlog). Re-check
+        # right before sending each file, not just at bundle start.
+        if self._remote_landed(bundle, artifact):
+            self.logger.info("File %s already remote; skipping upload", artifact.remote_name)
+            return 1
         for attempt in range(2):
             responses: list[Any] = []
             error: Exception | None = None

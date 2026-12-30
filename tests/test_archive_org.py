@@ -48,6 +48,11 @@ def test_archive_overloaded_detection() -> None:
         "- total_tasks_queued exceeds global_limit"
     )
     assert is_archive_overloaded("warning: s3 is overloaded, sleeping")
+    assert is_archive_overloaded(
+        "MaxRetryError(\"HTTPSConnectionPool(host='s3.us.archive.org'): Max retries "
+        "exceeded with url: /item/video.mp4 (Caused by SSLError(SSLEOFError(8, "
+        "'EOF occurred in violation of protocol (_ssl.c:2427)')))\")"
+    )
     assert not is_archive_overloaded("HTTP Error 404: Not Found")
     assert not is_archive_overloaded("authentication failed")
 
@@ -106,6 +111,19 @@ def test_archive_bundle_overload_raises_overloaded_error(app_config, logger, tmp
     )
     client._get_item = lambda *args, **kwargs: fake
     with pytest.raises(ArchiveOverloadedError, match="overloaded"):
+        client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+
+
+def test_ssl_eof_upload_failure_is_overloaded(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = SslEofItem(bundle.identifier)
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    with pytest.raises(ArchiveOverloadedError):
         client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
 
 
@@ -313,6 +331,16 @@ class FakeUploadItem:
         self.derived = True
 
 
+class SslEofItem(FakeUploadItem):
+    def upload(self, files, metadata, **kwargs):
+        raise RuntimeError(
+            "MaxRetryError(\"HTTPSConnectionPool(host='s3.us.archive.org', port=443): "
+            "Max retries exceeded with url: /theplainbagel-AbC_-123xyZ/video.mp4 "
+            "(Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of "
+            "protocol (_ssl.c:2427)')))\")"
+        )
+
+
 class LandedThenOverloadItem(FakeUploadItem):
     """Records the file remotely, then raises overload (PUT hit 100%,
     commit/queue step failed) — the library used to re-upload it blindly."""
@@ -338,6 +366,49 @@ class LandedThenOverloadItem(FakeUploadItem):
         return [SimpleNamespace(status_code=200) for _ in files]
 
 
+class LaggyListingItem(FakeUploadItem):
+    """First remote listing is empty (S3 commit lag); later listings show
+    the files. The pre-upload landed-check must skip every file."""
+
+    def __init__(self, identifier):
+        super().__init__(identifier)
+        self.listings = 0
+        self.upload_calls = 0
+
+    def get_files(self):
+        self.listings += 1
+        if self.listings == 1:
+            return []
+        return list(self.files.values())
+
+    def upload(self, files, metadata, **kwargs):
+        self.upload_calls += 1
+        return super().upload(files, metadata, **kwargs)
+
+
+def test_laggy_listing_files_skipped_before_upload(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = LaggyListingItem(bundle.identifier)
+    fake.exists = True
+    fake.metadata = {"youtube_id": "AbC_-123xyZ", "identifier": bundle.identifier}
+    for artifact in bundle.artifacts:
+        fake.files[artifact.remote_name] = SimpleNamespace(
+            name=artifact.remote_name, size=artifact.size
+        )
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        tmp_path / name
+    ).read_bytes()
+    result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert result.status == "complete"
+    assert fake.upload_calls == 0  # nothing re-sent once listings caught up
+
+
 class TransientFailItem(FakeUploadItem):
     def __init__(self, identifier):
         super().__init__(identifier)
@@ -347,7 +418,7 @@ class TransientFailItem(FakeUploadItem):
         for name in files:
             self.calls.append(Path(name).name)
         if len(self.calls) == 1:
-            raise RuntimeError("connection reset by peer")
+            raise RuntimeError("temporary socket hiccup")
         self.exists = True
         self.metadata.update(metadata)
         for name in files:

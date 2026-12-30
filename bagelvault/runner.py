@@ -559,7 +559,7 @@ class ArchiverRunner:
             outage_retries += 1
             self.logger.warning(
                 "Video %s failed during an internet outage; waiting to retry it "
-                "(attempt not counted, resumable download resumes, retry %d/%d)",
+                "(attempt not counted, resumable transfer resumes, retry %d/%d)",
                 video_id,
                 outage_retries,
                 max_outage_retries,
