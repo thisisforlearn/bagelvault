@@ -38,6 +38,14 @@ class DownloadError(ArchiverError):
     pass
 
 
+class YouTubeBlockedError(EnumerationError, DownloadError):
+    """YouTube refuses unauthenticated requests from this IP/session.
+
+    Session-wide (bot check / media 403 / undecryptable browser cookies),
+    not a per-video failure: callers must stop the batch, not burn attempts.
+    """
+
+
 class MediaError(ArchiverError):
     pass
 

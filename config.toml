@@ -16,6 +16,11 @@ work_dir = "./work"
 # videos_dir omitted on purpose: defaults to <work_dir>/../videos (i.e.
 # ./videos next to ./work). Set it explicitly only to put videos elsewhere.
 cookies_file = ""
+# Alternative to cookies_file (set only one): bare browser name yt-dlp reads
+# logged-in YouTube cookies from, e.g. "firefox" or "edge". Chrome usually
+# fails with "Failed to decrypt with DPAPI" (app-bound encryption, yt-dlp
+# issue #10927) — prefer a cookies.txt export (cookies_file above) there.
+cookies_from_browser = ""
 
 # Must be true (set locally, not committed) before run/download/upload will
 # touch videos: confirms the creator's written permission for this archive.

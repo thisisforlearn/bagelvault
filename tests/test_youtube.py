@@ -5,10 +5,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from test_config import ROOT
 
 from bagelvault.config import load_config
-from bagelvault.youtube import YtDlpClient
+from bagelvault.errors import ConfigError, DownloadError, YouTubeBlockedError
+from bagelvault.youtube import (
+    YtDlpClient,
+    _redacted_command,
+    is_media_forbidden,
+    is_youtube_auth_blocked,
+)
 
 
 def test_base_args_include_extractor_args(tmp_path, logger) -> None:
@@ -42,3 +49,129 @@ def test_base_args_passes_cookies_file(tmp_path, logger) -> None:
     client = YtDlpClient(config, logger)
     args = client.base_args()
     assert args[args.index("--cookies") + 1] == str(cookies)
+
+
+def test_base_args_passes_cookies_from_browser(tmp_path, logger) -> None:
+    config = load_config(ROOT / "config.toml")
+    config = replace(
+        config,
+        ytdlp_extractor_args="",
+        cookies_from_browser="firefox",
+        work_dir=(tmp_path / "work").resolve(),
+    )
+    client = YtDlpClient(config, logger)
+    args = client.base_args()
+    assert args[args.index("--cookies-from-browser") + 1] == "firefox"
+    assert "--cookies" not in args
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ERROR: [youtube] x: Sign in to confirm you're not a bot. "
+        "Use --cookies-from-browser or --cookies for the authentication.",
+        "ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp/yt-dlp/issues/10927",
+        "ERROR: HTTP Error 429: Too Many Requests",
+        "Please complete the captcha to continue",
+    ],
+)
+def test_auth_blocked_detection(text) -> None:
+    assert is_youtube_auth_blocked(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This video is private",
+        "Video unavailable",
+        "HTTP Error 404: Not Found",
+        # Age gates share the "Sign in to confirm" phrasing; not a bot block.
+        "Sign in to confirm your age",
+        # The --cookies-from-browser hint alone does not prove a session block.
+        "Use --cookies-from-browser or --cookies for the authentication",
+        # A single 403 is not by itself a session block.
+        "yt-dlp failed: HTTP Error 403: Forbidden",
+    ],
+)
+def test_auth_blocked_detection_negatives(text) -> None:
+    assert not is_youtube_auth_blocked(text)
+
+
+def test_media_forbidden_detection() -> None:
+    assert is_media_forbidden("unable to download video data: HTTP Error 403: Forbidden")
+    assert is_media_forbidden("HTTP 403 Forbidden")
+    assert not is_media_forbidden("HTTP Error 404: Not Found")
+
+
+def test_base_args_rejects_injected_browser_value(tmp_path, logger) -> None:
+    config = load_config(ROOT / "config.toml")
+    config = replace(
+        config, cookies_from_browser="--exec=evil", work_dir=(tmp_path / "work").resolve()
+    )
+    client = YtDlpClient(config, logger)
+    with pytest.raises(ConfigError):
+        client.base_args()
+
+
+def test_redacted_command_covers_equals_form() -> None:
+    rendered = _redacted_command(
+        ["yt-dlp", "--cookies-from-browser=chrome", "--cookies=/tmp/c.txt"]
+    )
+    assert "chrome" not in rendered
+    assert "/tmp/c.txt" not in rendered
+
+
+def test_download_format_bot_block_raises_blocked(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    stderr = (
+        "ERROR: [youtube] abc: Sign in to confirm you're not a bot. "
+        "Use --cookies-from-browser or --cookies"
+    )
+    monkeypatch.setattr(
+        client,
+        "_run_with_progress",
+        lambda args, label: subprocess.CompletedProcess(args, 1, "", stderr),
+    )
+    with pytest.raises(YouTubeBlockedError, match="cookies"):
+        client.download_format("AbC_-123xyZ", "140", tmp_path / "audio-140.m4a")
+
+
+def test_download_format_403_needs_second_distinct_video(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    stderr = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+    monkeypatch.setattr(
+        client,
+        "_run_with_progress",
+        lambda args, label: subprocess.CompletedProcess(args, 1, "", stderr),
+    )
+    # First video (twice): an ordinary per-video failure, attempt counted.
+    for _ in range(2):
+        with pytest.raises(DownloadError):
+            client.download_format("AbC_-123xyZ", "140", tmp_path / "a.m4a")
+    # A second distinct video corroborates a session-wide block.
+    with pytest.raises(YouTubeBlockedError):
+        client.download_format("XyZ_-123AbC", "140", tmp_path / "b.m4a")
+
+
+def test_fetch_video_info_bot_block_classified(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    stderr = "ERROR: [youtube] AbC_-123xyZ: Sign in to confirm you're not a bot."
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, timeout=None: subprocess.CompletedProcess(args, 1, "", stderr),
+    )
+    with pytest.raises(YouTubeBlockedError):
+        client.fetch_video_info("AbC_-123xyZ")

@@ -28,6 +28,7 @@ from .errors import (
     VideoLiveError,
     VideoUnavailableError,
     VideoUpcomingError,
+    YouTubeBlockedError,
 )
 from .formats import build_archive_plan
 from .metadata import make_item_identifier
@@ -51,7 +52,7 @@ from .utils import (
     human_bytes,
     utc_iso,
 )
-from .youtube import AuxiliaryFiles, ChannelSnapshot, YtDlpClient
+from .youtube import BLOCKED_HELP, AuxiliaryFiles, ChannelSnapshot, YtDlpClient
 
 SUSPECT_STATUSES = {
     STATUS_PREPARED,
@@ -85,6 +86,7 @@ class RunReport:
     paused: bool = False
     session_exhausted: bool = False
     disk_low: bool = False
+    blocked: bool = False
     elapsed_seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
 
@@ -198,6 +200,9 @@ class ArchiverRunner:
             if options.discover:
                 try:
                     self._discover(store, report)
+                except YouTubeBlockedError:
+                    report.blocked = True
+                    self.logger.error(BLOCKED_HELP)
                 except EnumerationError as exc:
                     if not store.list_all():
                         raise
@@ -205,6 +210,17 @@ class ArchiverRunner:
                         "Channel discovery failed; continuing with existing state: %s",
                         exc,
                     )
+            if report.blocked and options.reuse_cached_info:
+                # Cached-info rebuilds/uploads need no YouTube contact for
+                # already-prepared bundles; per-format blocks still stop us.
+                self.logger.warning(
+                    "Discovery blocked, but --reuse-info set; continuing with cached info"
+                )
+                report.blocked = False
+            if report.blocked:
+                self._save_discovery_report(store, report)
+                report.elapsed_seconds = time.monotonic() - started
+                return report
             if not self._wait_online(report, deadline):
                 self._save_discovery_report(store, report)
                 report.elapsed_seconds = time.monotonic() - started
@@ -262,13 +278,15 @@ class ArchiverRunner:
                     deadline,
                 )
                 progress("Batch (run)", number, len(records), self.logger)
+                if self._stop_if_blocked(report):
+                    break
             self._save_discovery_report(store, report)
             counts = store.counts()
             store.checkpoint()
         report.elapsed_seconds = time.monotonic() - started
         self.logger.info(
             "Session finished in %s: processed=%d complete=%d skipped=%d failed=%d live=%d "
-            "upcoming=%d unavailable=%d paused=%s session_exhausted=%s",
+            "upcoming=%d unavailable=%d paused=%s session_exhausted=%s blocked=%s",
             _format_elapsed(report.elapsed_seconds),
             report.processed,
             report.completed,
@@ -279,6 +297,7 @@ class ArchiverRunner:
             report.unavailable,
             report.paused,
             report.session_exhausted,
+            report.blocked,
         )
         self.logger.info("State counts: %s", counts)
         return report
@@ -304,10 +323,17 @@ class ArchiverRunner:
             if options.discover:
                 try:
                     self._discover(store, report)
+                except YouTubeBlockedError:
+                    report.blocked = True
+                    self.logger.error(BLOCKED_HELP)
                 except EnumerationError as exc:
                     if not store.list_all():
                         raise
                     self.logger.warning("Discovery failed; using existing state: %s", exc)
+            if report.blocked:
+                self._save_discovery_report(store, report)
+                report.elapsed_seconds = time.monotonic() - started
+                return report
             records = [
                 record
                 for record in store.candidates(
@@ -335,6 +361,8 @@ class ArchiverRunner:
                 report.processed += 1
                 self._resilient(store, None, record.video_id, report, deadline=deadline)
                 progress("All downloads", number, len(records), self.logger)
+                if self._stop_if_blocked(report):
+                    break
         report.elapsed_seconds = time.monotonic() - started
         return report
 
@@ -394,6 +422,8 @@ class ArchiverRunner:
                     store, client, record.video_id, report, True, options.force, deadline
                 )
                 progress("All uploads", number, len(records), self.logger)
+                if self._stop_if_blocked(report):
+                    break
                 current = store.get(record.video_id)
                 if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
                     # Requeue only retryable failures with attempts left;
@@ -444,6 +474,8 @@ class ArchiverRunner:
                 return
             failed, errors = report.failed, len(report.errors)
             self._process_record(store, client, video_id, report, reuse, force, deadline)
+            if report.blocked:
+                return  # session-wide auth block; batch loop stops on this
             if report.failed == failed:
                 return
             if not self._outage_now("archive.org" if client is not None else "www.youtube.com"):
@@ -488,6 +520,12 @@ class ArchiverRunner:
                     report.paused = True
                 return
 
+    def _stop_if_blocked(self, report: RunReport) -> bool:
+        if not report.blocked:
+            return False
+        self.logger.error(BLOCKED_HELP)
+        return True
+
     def _wait_online(self, report: RunReport, deadline: float | None = None) -> bool:
         """Wait out an outage before starting a video; False means stop."""
         if self._pause_requested():
@@ -526,18 +564,25 @@ class ArchiverRunner:
             if refresh:
                 try:
                     self._discover(store, RunReport())
+                except YouTubeBlockedError:
+                    self.logger.error(BLOCKED_HELP)
+                    raise  # session-wide; a stale compare would mislead
                 except EnumerationError as exc:
                     self.logger.warning("Could not refresh the channel list: %s", exc)
             return compare(self.config, store, self.logger)
 
-    def auto(self, batch: int = 5, interval_minutes: int = 360) -> None:
-        """Run forever: compare, download a batch, upload it, repeat."""
+    def auto(self, batch: int = 5, interval_minutes: int = 360) -> bool:
+        """Run forever: compare, download a batch, upload it, repeat.
+
+        Returns True when it stopped because YouTube blocked the session.
+        """
         if batch < 1:
             raise ArchiverError("auto --batch must be at least 1")
         if interval_minutes < 1:
             raise ArchiverError("auto --interval must be at least 1 minute")
         load_credentials(required=True)
         keep_awake()
+        blocked_stop = False
         last_reset = last_compare = float("-inf")
         while not self._pause_requested():
             idle = True
@@ -557,16 +602,27 @@ class ArchiverRunner:
                     last_compare = now
                 if self._pause_requested():
                     break
-                self.upload()
+                first_upload = self.upload()
                 if self._pause_requested():
+                    break
+                if first_upload.blocked:
+                    blocked_stop = True
                     break
                 report = self.download(RunOptions(discover=False, limit=batch))
                 if self._pause_requested():
                     break
                 uploaded = self.upload()
                 idle = not (report.downloaded or uploaded.completed)
+                if report.blocked or uploaded.blocked:
+                    # Already-downloaded bundles above still got uploaded;
+                    # downloading more needs operator cookies. Stop cleanly.
+                    blocked_stop = True
+                    break
             except KeyboardInterrupt:
                 raise
+            except YouTubeBlockedError:
+                blocked_stop = True  # help already logged at the raise site
+                break
             except Exception:
                 self.logger.exception("Cycle failed; retrying in 5 minutes")
                 if not self._sleep_or_pause(300):
@@ -576,7 +632,11 @@ class ArchiverRunner:
                 self.logger.info("Nothing to do; sleeping")
                 if not self._sleep_or_pause(interval_minutes * 60):
                     break
-        self.logger.warning("Pause marker found; stopping (use `resume` to clear it)")
+        if blocked_stop:
+            self.logger.error("Stopped: YouTube session blocked (see fix above)")
+        elif self._pause_requested():
+            self.logger.warning("Pause marker found; stopping (use `resume` to clear it)")
+        return blocked_stop
 
     def _sleep_or_pause(self, seconds: float) -> bool:
         """Sleep in 1s ticks; False when PAUSE is requested."""
@@ -761,6 +821,8 @@ class ArchiverRunner:
         force: bool = False,
         deadline: float | None = None,
     ) -> None:
+        prior = store.get(video_id)
+        prior_status = prior.status if prior else STATUS_PENDING
         store.start_attempt(video_id)
         identifier = make_item_identifier(self.config, video_id)
         item_id: str | None = None
@@ -844,6 +906,21 @@ class ArchiverRunner:
             report.failed += 1
             report.errors.append(f"{video_id}: {exc}")
             self.logger.error("Identifier collision for %s: %s", video_id, exc)
+        except YouTubeBlockedError as exc:
+            # Not this video's fault: refund the attempt and let the batch
+            # loop stop instead of failing every remaining video the same
+            # way. Preserve a ready-to-upload prior status (downloaded/
+            # prepared) so `upload` does not silently skip the bundle;
+            # anything else goes back to pending.
+            store.refund_attempt(video_id)
+            restore = (
+                prior_status
+                if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED)
+                else STATUS_PENDING
+            )
+            self._safe_set_status(store, video_id, restore, str(exc), item_id)
+            report.blocked = True
+            self.logger.error("YouTube blocked for %s; stopping batch", video_id)
         except KeyboardInterrupt:
             store.refund_attempt(video_id)  # an interruption is not a failure
             try:

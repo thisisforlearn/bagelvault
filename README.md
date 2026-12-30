@@ -109,11 +109,28 @@ export IA_ACCESS_KEY="..."
 export IA_SECRET_KEY="..."
 ```
 
-Optional YouTube cookies, if YouTube requires them:
+YouTube cookies are effectively required for long batches: without them
+YouTube starts answering with a "Sign in to confirm you're not a bot"
+check and/or HTTP 403 on media downloads after some dozens of videos.
+bagelvault detects this, stops the batch at the first blocked video
+(without burning its attempts), and tells you how to fix it. Set exactly
+one auth source in `config.local.toml` (never commit a cookies file —
+`*cookies*.txt` is gitignored):
 
-```bash
-export YT_COOKIES_FILE="/path/to/cookies.txt"
+```toml
+cookies_file = "cookies.txt"        # exported from a logged-in browser session
+# cookies_from_browser = "firefox"  # alternative: browser yt-dlp reads cookies from
 ```
+
+For `cookies.txt`: log in to youtube.com, export the cookies with a
+"Get cookies.txt LOCALLY" browser extension, and save the file in the
+project folder. This is the reliable route on Windows: reading Chrome
+cookies directly (`cookies_from_browser = "chrome"`) usually fails with
+"Failed to decrypt with DPAPI" (Chrome app-bound encryption, yt-dlp
+issue #10927). `YT_COOKIES_FILE` / `YT_COOKIES_FROM_BROWSER` environment
+variables work too, as do `--cookies` / `--cookies-from-browser` flags on
+`download`, `run`, and `build`. Videos failed by earlier blocked runs
+recover with `reset-failed`.
 
 ## Commands
 
@@ -235,8 +252,9 @@ From now on, add `--config config.local.toml` to every command below.
 python -m bagelvault --config config.local.toml doctor
 ```
 
-All lines should say `[OK ]`. The only acceptable `[FAIL]` before Step 6 is
-"IA credentials".
+All lines should say `[OK ]`. The acceptable `[FAIL]`s before Step 6 are
+"IA credentials" and "youtube-auth" (set `cookies_file` in
+`config.local.toml` as described in Requirements before long batches).
 
 ### 6. Save your archive.org keys once (so you never type them again)
 
@@ -324,7 +342,7 @@ and stores them the same User-env way as Step 6). Remove it with
 |---|---|
 | `permission ... not acknowledged` | You forgot `--config config.local.toml`, or Step 4's edit didn't save. |
 | `IA credentials are missing` | Do Step 6, then close/reopen PowerShell. |
-| `HTTP Error 403: Forbidden` on every video | Your IP is being rate-limited by YouTube. Wait a while, or set a cookies file (`cookies_file` in config) from a logged-in browser session. Do **not** switch `ytdlp_extractor_args` back to `tv_simply,android_vr,...` — those now return 403s (verified). |
+| `Sign in to confirm you're not a bot`, or `HTTP Error 403: Forbidden` on every video | YouTube is blocking unauthenticated requests from your IP (new runs stop at the first blocked video and print `blocked=True`). Export a logged-in `cookies.txt` and set `cookies_file = "cookies.txt"` in `config.local.toml` (Chrome `--cookies-from-browser` usually fails DPAPI decryption — see Requirements), then rerun. Recover videos failed by older blocked runs with `reset-failed`. Do **not** switch `ytdlp_extractor_args` back to `tv_simply,android_vr,...` — those now return 403s (verified). |
 | `Another archiver process is running` | A previous bagelvault is still open (maybe `auto`). Close it, or `pause` it. |
 | `Only X GiB free; stopping` | Free disk space (upload finished videos, then rerun). |
 | Command not found / wrong Python | You are in the wrong folder or `.venv` is not activated — redo Step 3. |

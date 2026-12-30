@@ -95,6 +95,83 @@ def test_extractor_args_rejects_non_string(tmp_path) -> None:
         load_config(path)
 
 
+def test_cookies_from_browser_parsed(tmp_path) -> None:
+    source = (ROOT / "config.toml").read_text(encoding="utf-8")
+    source = source.replace('cookies_from_browser = ""', 'cookies_from_browser = "Firefox"')
+    path = tmp_path / "config.toml"
+    path.write_text(source, encoding="utf-8")
+    config = load_config(path)
+    assert config.cookies_from_browser == "firefox"
+
+
+def test_cookies_from_browser_rejects_unknown(tmp_path) -> None:
+    source = (ROOT / "config.toml").read_text(encoding="utf-8")
+    source = source.replace('cookies_from_browser = ""', 'cookies_from_browser = "evil; rm -rf /"')
+    path = tmp_path / "config.toml"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(ConfigError, match="cookies_from_browser"):
+        load_config(path)
+
+
+def test_cookies_file_and_browser_conflict(tmp_path) -> None:
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    source = (ROOT / "config.toml").read_text(encoding="utf-8")
+    source = source.replace('cookies_file = ""', f'cookies_file = "{cookies.as_posix()}"')
+    source = source.replace('cookies_from_browser = ""', 'cookies_from_browser = "firefox"')
+    path = tmp_path / "config.toml"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(ConfigError, match="cookies"):
+        load_config(path)
+
+
+def test_with_overrides_auth_conflict_and_clearing(tmp_path) -> None:
+    config = load_config(ROOT / "config.toml")
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    browser_config = config.with_overrides(cookies_from_browser="firefox")
+    with pytest.raises(ConfigError, match="only one"):
+        browser_config.with_overrides(cookies_file=cookies)
+    # Clearing the browser first makes setting the file legal.
+    cleared = browser_config.with_overrides(cookies_from_browser="")
+    assert cleared.with_overrides(cookies_file=cookies).cookies_file == cookies.resolve()
+    with pytest.raises(ConfigError):
+        config.with_overrides(cookies_from_browser=123)  # type: ignore[arg-type]
+
+
+def _write_config(tmp_path, cookies_file_line=None, browser_line=None):
+    source = (ROOT / "config.toml").read_text(encoding="utf-8")
+    if cookies_file_line is not None:
+        source = source.replace('cookies_file = ""', cookies_file_line)
+    if browser_line is not None:
+        source = source.replace('cookies_from_browser = ""', browser_line)
+    path = tmp_path / "config.toml"
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def test_env_cookies_file_overrides_toml_browser(tmp_path, monkeypatch) -> None:
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    path = _write_config(tmp_path, browser_line='cookies_from_browser = "firefox"')
+    monkeypatch.setenv("YT_COOKIES_FILE", str(cookies))
+    monkeypatch.delenv("YT_COOKIES_FROM_BROWSER", raising=False)
+    config = load_config(path)
+    assert config.cookies_file == cookies.resolve()
+    assert config.cookies_from_browser == ""
+
+
+def test_env_browser_overrides_toml_file(tmp_path, monkeypatch) -> None:
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    path = _write_config(tmp_path, cookies_file_line=f'cookies_file = "{cookies.as_posix()}"')
+    monkeypatch.setenv("YT_COOKIES_FROM_BROWSER", "edge")
+    monkeypatch.delenv("YT_COOKIES_FILE", raising=False)
+    config = load_config(path)
+    assert config.cookies_from_browser == "edge"
+    assert config.cookies_file is None
+
+
 def test_credentials_from_env(monkeypatch) -> None:
     monkeypatch.setenv("IA_ACCESS_KEY", "access123")
     monkeypatch.setenv("IA_SECRET_KEY", "secret123")

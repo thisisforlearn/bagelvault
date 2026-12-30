@@ -22,19 +22,63 @@ from urllib.parse import urlparse
 
 import requests
 
-from .config import AppConfig
+from .config import AppConfig, validate_cookie_browser
 from .errors import (
     DownloadError,
     EnumerationError,
     VideoLiveError,
     VideoUnavailableError,
     VideoUpcomingError,
+    YouTubeBlockedError,
 )
 from .logging_utils import redact
 from .net import NO_WINDOW, progress
 from .utils import atomic_write_bytes, utc_iso
 
 WATCH_URL = "https://www.youtube.com/watch?v={video_id}"
+
+# Strong session-wide refusal markers: bot check / captcha / throttling on
+# metadata, or undecryptable browser cookies. These fail for every video,
+# so the runner stops instead of burning one attempt per video (2026-12-30
+# field failure: 58x media 403 + 3x sign-in bot-check in one 100-video
+# batch). Deliberately NOT "sign in to confirm" alone (age gates say that
+# too) and NOT a bare 403 (can be one bad format/client): media-download
+# 403s are corroborated across distinct videos before they stop a batch.
+AUTH_BLOCK_MARKERS = (
+    "not a bot",
+    "failed to decrypt",
+    "http error 429",
+    "too many requests",
+    "captcha",
+)
+
+MEDIA_FORBIDDEN_MARKERS = (
+    "http error 403",
+    "403: forbidden",
+    "403 forbidden",
+)
+
+BLOCKED_HELP = (
+    "YouTube is blocking unauthenticated requests from this IP (bot check / "
+    "HTTP 403 / 429). Stopping this batch; remaining videos keep their attempts. "
+    "Fix: log in to YouTube in a browser, export a cookies.txt and set "
+    "cookies_file in config.local.toml (or YT_COOKIES_FILE), or set "
+    "cookies_from_browser to that browser (firefox/edge; Chrome usually "
+    "fails DPAPI decryption, use cookies.txt there), then rerun. Videos "
+    "failed by earlier blocked runs: reset-failed."
+)
+
+
+def is_youtube_auth_blocked(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in AUTH_BLOCK_MARKERS)
+
+
+def is_media_forbidden(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in MEDIA_FORBIDDEN_MARKERS)
+
+
 EMPTY_TAB_MARKERS = (
     "does not have a",
     "does not have any",
@@ -87,6 +131,9 @@ class YtDlpClient:
                 )
             }
         )
+        # Distinct videos whose media download 403'd this session; a second
+        # distinct video corroborates an IP-wide block (see download_format).
+        self._forbidden_videos: set[str] = set()
 
     def _find_command(self) -> list[str]:
         if importlib.util.find_spec("yt_dlp") is not None:
@@ -111,7 +158,13 @@ class YtDlpClient:
             "3",
             "--no-mtime",
         ]
-        if self.config.cookies_file:
+        # Config validation guarantees at most one auth source and an
+        # allowlisted browser name; re-validate here so a dataclass-replaced
+        # config can never smuggle extra yt-dlp arguments via this value.
+        browser = validate_cookie_browser(self.config.cookies_from_browser)
+        if browser:
+            args.extend(["--cookies-from-browser", browser])
+        elif self.config.cookies_file:
             args.extend(["--cookies", str(self.config.cookies_file)])
         if self.config.ytdlp_extractor_args:
             for token in self.config.ytdlp_extractor_args.split(" "):
@@ -134,6 +187,8 @@ class YtDlpClient:
             self.logger.info("Listing %s", tab_url)
             try:
                 payload = self._extract_json(["--flat-playlist", "--dump-single-json", tab_url])
+            except YouTubeBlockedError:
+                raise  # session-wide: every other tab will fail the same way
             except EnumerationError as exc:
                 message = str(exc)
                 if any(marker in message.lower() for marker in EMPTY_TAB_MARKERS):
@@ -285,10 +340,17 @@ class YtDlpClient:
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
         result = self._run_with_progress(args, output_path.name)
         if result.returncode != 0:
-            raise DownloadError(
-                f"yt-dlp failed for {video_id} format {format_id}: "
-                f"{redact(_tail(result.stderr), self._secrets())}"
-            )
+            # Scan the full stderr for markers (tail only for stored detail).
+            blocked = is_youtube_auth_blocked(result.stderr)
+            if not blocked and is_media_forbidden(result.stderr):
+                self._forbidden_videos.add(video_id)
+                blocked = len(self._forbidden_videos) >= 2
+            detail = _sanitize_warning(redact(_tail(result.stderr), self._secrets()))
+            if blocked:
+                raise YouTubeBlockedError(
+                    f"{BLOCKED_HELP} yt-dlp failed for {video_id} format {format_id}: {detail}"
+                )
+            raise DownloadError(f"yt-dlp failed for {video_id} format {format_id}: {detail}")
         candidates = [output_path]
         if expected_ext:
             candidates.append(output_path.with_suffix(f".{expected_ext}"))
@@ -494,7 +556,10 @@ class YtDlpClient:
         result = self._run([*self.base_args(), *extra_args])
         if result.returncode != 0:
             message = _tail(result.stderr) or result.stdout[-1000:]
-            raise EnumerationError(redact(message.strip(), self._secrets()))
+            detail = redact(message.strip(), self._secrets())
+            if is_youtube_auth_blocked(result.stderr + result.stdout):
+                raise YouTubeBlockedError(f"{BLOCKED_HELP} yt-dlp: {_sanitize_warning(detail)}")
+            raise EnumerationError(detail)
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as exc:
@@ -670,15 +735,25 @@ def _sanitize_warning(value: object) -> str:
 def _redacted_command(args: list[str]) -> str:
     """Join argv for debug logs without cookie paths or token-like values."""
     safe: list[str] = []
-    skip_next = False
+    skip_label: str | None = None
     for arg in args:
-        if skip_next:
-            safe.append("<cookies-file>")
-            skip_next = False
+        if skip_label is not None:
+            safe.append(skip_label)
+            skip_label = None
             continue
         if arg == "--cookies":
             safe.append(arg)
-            skip_next = True
+            skip_label = "<cookies-file>"
+            continue
+        if arg == "--cookies-from-browser":
+            safe.append(arg)
+            skip_label = "<browser>"
+            continue
+        if arg.startswith("--cookies-from-browser="):
+            safe.append("--cookies-from-browser=<browser>")
+            continue
+        if arg.startswith("--cookies="):
+            safe.append("--cookies=<cookies-file>")
             continue
         safe.append(re.sub(r"(token=)[^,}\s]+", r"\1<redacted>", arg))
     return " ".join(safe)

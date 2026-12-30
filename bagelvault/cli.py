@@ -84,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="VIDEO_ID",
         help="YouTube video ID to build; repeatable",
     )
+    build.add_argument("--cookies", type=Path, help="yt-dlp cookies file")
+    build.add_argument(
+        "--cookies-from-browser",
+        help="Browser yt-dlp reads YouTube cookies from (bare name only, e.g. firefox)",
+    )
 
     for name, help_text in (
         ("download", "Download many videos now, upload later"),
@@ -96,6 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "download":
             batch.add_argument("--skip-discover", action="store_false", dest="discover")
             batch.add_argument("--cookies", type=Path, help="yt-dlp cookies file")
+            batch.add_argument(
+                "--cookies-from-browser",
+                help="Browser yt-dlp reads YouTube cookies from (bare name only, e.g. firefox)",
+            )
             batch.add_argument("--session-minutes", type=_positive_int)
         else:
             batch.add_argument("--force", action="store_true")
@@ -136,6 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--collection", help="Override the archive.org collection")
     run.add_argument("--session-minutes", type=_positive_int, help="Override session time budget")
     run.add_argument("--cookies", type=Path, help="Override yt-dlp cookies file")
+    run.add_argument(
+        "--cookies-from-browser",
+        help="Browser yt-dlp reads YouTube cookies from (bare name only, e.g. firefox)",
+    )
     run.add_argument(
         "--no-cleanup",
         action="store_false",
@@ -254,10 +267,11 @@ def main(argv: list[str] | None = None) -> int:
             done = report.downloaded if args.command == "download" else report.completed
             print(
                 f"{args.command}ed={done} skipped={report.skipped} failed={report.failed} "
+                f"blocked={report.blocked} "
                 f"paused={report.paused} session_exhausted={report.session_exhausted} "
                 f"disk_low={report.disk_low}"
             )
-            return 1 if report.failed else 0
+            return 1 if (report.failed or report.blocked) else 0
         if args.command == "compare":
             rows = ArchiverRunner(config, logger).compare_all()
             counts: dict[str, int] = {}
@@ -269,8 +283,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Full list: {config.state_dir / 'compare.csv'}")
             return 0
         if args.command == "auto":
-            ArchiverRunner(config, logger).auto(args.batch, args.interval)
-            return 0
+            blocked_stop = ArchiverRunner(config, logger).auto(args.batch, args.interval)
+            return 1 if blocked_stop else 0
         if args.command == "run":
             options = RunOptions(
                 discover=args.discover,
@@ -286,12 +300,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     f"processed={report.processed} complete={report.completed} "
-                    f"skipped={report.skipped} failed={report.failed} "
+                    f"skipped={report.skipped} failed={report.failed} blocked={report.blocked} "
                     f"live={report.live} upcoming={report.upcoming} "
                     f"unavailable={report.unavailable} paused={report.paused} "
                     f"session_exhausted={report.session_exhausted}"
                 )
-            return 1 if report.failed else 0
+            return 1 if (report.failed or report.blocked) else 0
         if args.command == "verify":
             report = ArchiverRunner(config, logger).verify_all(tuple(args.only_id))
             if args.as_json:
@@ -469,6 +483,8 @@ def _load_config(args: argparse.Namespace) -> AppConfig:
         overrides["session_minutes"] = args.session_minutes
     if getattr(args, "cookies", None):
         overrides["cookies_file"] = args.cookies
+    if getattr(args, "cookies_from_browser", None):
+        overrides["cookies_from_browser"] = args.cookies_from_browser
     if getattr(args, "cleanup", None) is not None:
         overrides["cleanup_after_upload"] = args.cleanup
     return config.with_overrides(**overrides)
@@ -541,6 +557,28 @@ def _status(config: AppConfig, as_json: bool) -> int:
     return 0
 
 
+def _cookies_file_usable(path: Path) -> bool:
+    """True when the file plausibly holds YouTube cookies (doctor only ever
+    inspects domains, never prints cookie values)."""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if "youtube.com" in line:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _cookies_file_detail(path: Path) -> str:
+    if _cookies_file_usable(path):
+        return f"cookies file: {path} (contains youtube.com cookies)"
+    return (
+        f"cookies file: {path} (empty or no youtube.com cookies; "
+        "re-export while logged in to YouTube)"
+    )
+
+
 def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
     checks: list[dict[str, object]] = []
 
@@ -560,6 +598,27 @@ def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
         add("yt-dlp", True, ytdlp.version())
     except Exception as exc:
         add("yt-dlp", False, str(exc))
+    if config.cookies_from_browser:
+        detail = f"cookies from browser: {config.cookies_from_browser}"
+        if config.cookies_from_browser == "chrome" and os.name == "nt":
+            detail += (
+                " (warning: Chrome cookies usually fail DPAPI decryption on "
+                "Windows; a cookies.txt export is reliable)"
+            )
+        add("youtube-auth", True, detail)
+    elif config.cookies_file:
+        add(
+            "youtube-auth",
+            _cookies_file_usable(config.cookies_file),
+            _cookies_file_detail(config.cookies_file),
+        )
+    else:
+        add(
+            "youtube-auth",
+            False,
+            "not configured: long batches usually end in YouTube bot-check / HTTP 403 "
+            "without logged-in cookies (set cookies_file or cookies_from_browser)",
+        )
     try:
         ia_version = importlib_metadata.version("internetarchive")
         add("internetarchive", True, ia_version)
@@ -615,10 +674,17 @@ def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
             marker = "OK" if check["ok"] else "FAIL"
             print(f"[{marker:4s}] {check['check']}: {check['detail']}")
         if not all(bool(check["ok"]) for check in checks):
-            print(
-                "\nSet IA_ACCESS_KEY and IA_SECRET_KEY from "
-                "https://archive.org/account/s3.php before running uploads."
-            )
+            by_name = {str(check["check"]): bool(check["ok"]) for check in checks}
+            if not by_name.get("IA credentials", True):
+                print(
+                    "\nSet IA_ACCESS_KEY and IA_SECRET_KEY from "
+                    "https://archive.org/account/s3.php before running uploads."
+                )
+            if not by_name.get("youtube-auth", True):
+                print(
+                    "Set cookies_file (exported cookies.txt) or cookies_from_browser "
+                    "in config.local.toml before long download batches."
+                )
     return 0 if all(bool(check["ok"]) for check in checks) else 1
 
 

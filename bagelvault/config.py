@@ -38,6 +38,11 @@ IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{4,79}$")
 PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,40}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 ALLOWED_TABS = frozenset({"videos", "shorts", "streams"})
+# Browsers yt-dlp accepts for --cookies-from-browser (bare name only, no
+# profile spec, so the value can never smuggle extra yt-dlp arguments).
+ALLOWED_COOKIE_BROWSERS = frozenset(
+    {"brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale"}
+)
 KNOWN_KEYS = frozenset(
     {
         "channel_url",
@@ -54,6 +59,7 @@ KNOWN_KEYS = frozenset(
         "work_dir",
         "videos_dir",
         "cookies_file",
+        "cookies_from_browser",
         "permission_acknowledged",
         "cleanup_after_upload",
         "max_attempts",
@@ -111,6 +117,7 @@ class AppConfig:
     verify_poll_seconds: int
     config_path: Path
     videos_dir: Path | None = None
+    cookies_from_browser: str = ""
 
     @property
     def state_dir(self) -> Path:
@@ -146,6 +153,7 @@ class AppConfig:
         videos_dir: Path | None = None,
         collection: str | None = None,
         cookies_file: Path | None = None,
+        cookies_from_browser: str | None = None,
         permission_acknowledged: bool | None = None,
         cleanup_after_upload: bool | None = None,
         session_minutes: int | None = None,
@@ -164,6 +172,16 @@ class AppConfig:
             if not resolved.is_file():
                 raise ConfigError(f"Cookies file does not exist: {resolved}")
             changes["cookies_file"] = resolved
+        if cookies_from_browser is not None:
+            changes["cookies_from_browser"] = validate_cookie_browser(cookies_from_browser)
+        # Conflict check on the effective post-override state, so clearing
+        # one source ("") while setting the other is allowed.
+        effective_file = changes.get("cookies_file", self.cookies_file)
+        effective_browser = changes.get("cookies_from_browser", self.cookies_from_browser)
+        if effective_file is not None and effective_browser:
+            raise ConfigError(
+                "Set only one YouTube auth source: cookies_file or cookies_from_browser, not both"
+            )
         if permission_acknowledged is not None:
             changes["permission_acknowledged"] = permission_acknowledged
         if cleanup_after_upload is not None:
@@ -289,9 +307,31 @@ def load_config(path: Path) -> AppConfig:
     cookies_file_value = raw.get("cookies_file", "")
     if not isinstance(cookies_file_value, str):
         raise ConfigError("cookies_file must be a string")
+    browser_value = raw.get("cookies_from_browser", "")
+    if not isinstance(browser_value, str):
+        raise ConfigError("cookies_from_browser must be a string")
+    # Auth-source precedence: environment beats config file, wholly. Setting
+    # YT_COOKIES_FILE (or YT_COOKIES_FROM_BROWSER) ignores the other source
+    # in config.toml instead of conflicting with it. Both env vars set at
+    # once is ambiguous and rejected.
+    env_browser = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
     env_cookies = os.environ.get("YT_COOKIES_FILE", "").strip()
+    if env_browser and env_cookies:
+        raise ConfigError("Set only one of YT_COOKIES_FILE / YT_COOKIES_FROM_BROWSER, not both")
+    cookies_from_browser = ""
     cookies_file: Path | None = None
-    selected_cookies = env_cookies or cookies_file_value.strip()
+    selected_cookies = ""
+    if env_browser:
+        cookies_from_browser = validate_cookie_browser(env_browser)
+    elif env_cookies:
+        selected_cookies = env_cookies
+    else:
+        cookies_from_browser = validate_cookie_browser(browser_value)
+        selected_cookies = cookies_file_value.strip()
+        if cookies_from_browser and selected_cookies:
+            raise ConfigError(
+                "Set only one YouTube auth source: cookies_file or cookies_from_browser, not both"
+            )
     if selected_cookies:
         cookies_path = Path(selected_cookies).expanduser()
         if not cookies_path.is_absolute():
@@ -340,8 +380,21 @@ def load_config(path: Path) -> AppConfig:
         verify_poll_seconds=integer("verify_poll_seconds", DEFAULT_VERIFY_POLL, minimum=5),
         config_path=resolved,
         videos_dir=videos_dir,
+        cookies_from_browser=cookies_from_browser,
     )
     return config
+
+
+def validate_cookie_browser(value: object) -> str:
+    if not isinstance(value, str):
+        raise ConfigError("cookies_from_browser must be a string")
+    browser = value.strip().lower()
+    if browser and browser not in ALLOWED_COOKIE_BROWSERS:
+        raise ConfigError(
+            f"cookies_from_browser must be one of {', '.join(sorted(ALLOWED_COOKIE_BROWSERS))} "
+            f"(or empty); got {value.strip()!r}"
+        )
+    return browser
 
 
 def _validate_identifier(value: str, label: str) -> None:
