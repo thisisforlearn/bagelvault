@@ -60,6 +60,8 @@ KNOWN_KEYS = frozenset(
         "videos_dir",
         "cookies_file",
         "cookies_from_browser",
+        "anonymous_first",
+        "request_delay_seconds",
         "permission_acknowledged",
         "cleanup_after_upload",
         "max_attempts",
@@ -118,6 +120,10 @@ class AppConfig:
     config_path: Path
     videos_dir: Path | None = None
     cookies_from_browser: str = ""
+    # Anonymous-first ("real user") mode: start without cookies, escalate
+    # to the configured cookies only when YouTube blocks anonymous requests.
+    anonymous_first: bool = True
+    request_delay_seconds: float = 2.0
 
     @property
     def state_dir(self) -> Path:
@@ -154,6 +160,8 @@ class AppConfig:
         collection: str | None = None,
         cookies_file: Path | None = None,
         cookies_from_browser: str | None = None,
+        anonymous_first: bool | None = None,
+        request_delay_seconds: float | None = None,
         permission_acknowledged: bool | None = None,
         cleanup_after_upload: bool | None = None,
         session_minutes: int | None = None,
@@ -182,6 +190,16 @@ class AppConfig:
             raise ConfigError(
                 "Set only one YouTube auth source: cookies_file or cookies_from_browser, not both"
             )
+        if anonymous_first is not None:
+            changes["anonymous_first"] = anonymous_first
+        if request_delay_seconds is not None:
+            if (
+                isinstance(request_delay_seconds, bool)
+                or not math.isfinite(request_delay_seconds)
+                or request_delay_seconds < 0
+            ):
+                raise ConfigError("request_delay_seconds must be a finite number >= 0")
+            changes["request_delay_seconds"] = float(request_delay_seconds)
         if permission_acknowledged is not None:
             changes["permission_acknowledged"] = permission_acknowledged
         if cleanup_after_upload is not None:
@@ -381,6 +399,8 @@ def load_config(path: Path) -> AppConfig:
         config_path=resolved,
         videos_dir=videos_dir,
         cookies_from_browser=cookies_from_browser,
+        anonymous_first=boolean("anonymous_first", True),
+        request_delay_seconds=number("request_delay_seconds", 2.0),
     )
     return config
 

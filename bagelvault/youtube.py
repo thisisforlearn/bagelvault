@@ -134,6 +134,21 @@ class YtDlpClient:
         # Distinct videos whose media download 403'd this session; a second
         # distinct video corroborates an IP-wide block (see download_format).
         self._forbidden_videos: set[str] = set()
+        # Anonymous-first ("real user"): cookies are sent only after
+        # anonymous requests are blocked, unless config opts out.
+        self._auth_configured = bool(config.cookies_from_browser or config.cookies_file)
+        self._use_auth = self._auth_configured and not config.anonymous_first
+
+    def _can_escalate(self) -> bool:
+        return self._auth_configured and not self._use_auth
+
+    def _escalate_to_auth(self, reason: str) -> None:
+        self._use_auth = True
+        self.logger.warning(
+            "YouTube blocked anonymous requests (%s); retrying with the "
+            "configured cookies for the rest of this session",
+            reason,
+        )
 
     def _find_command(self) -> list[str]:
         if importlib.util.find_spec("yt_dlp") is not None:
@@ -162,9 +177,9 @@ class YtDlpClient:
         # allowlisted browser name; re-validate here so a dataclass-replaced
         # config can never smuggle extra yt-dlp arguments via this value.
         browser = validate_cookie_browser(self.config.cookies_from_browser)
-        if browser:
+        if self._use_auth and browser:
             args.extend(["--cookies-from-browser", browser])
-        elif self.config.cookies_file:
+        elif self._use_auth and self.config.cookies_file:
             args.extend(["--cookies", str(self.config.cookies_file)])
         if self.config.ytdlp_extractor_args:
             for token in self.config.ytdlp_extractor_args.split(" "):
@@ -315,37 +330,51 @@ class YtDlpClient:
         # resume the file itself. A truncated file with a valid header must
         # never be trusted on size alone (artifacts re-probes duration too).
         url = WATCH_URL.format(video_id=video_id)
-        args = [
-            *self.base_args(),
-            "--no-playlist",
-            "--continue",
-            "--fragment-retries",
-            str(self.config.fragment_retries),
-            "--concurrent-fragments",
-            str(self.config.concurrent_fragments),
-            "--no-write-info-json",
-            "--no-write-subs",
-            "--no-write-auto-subs",
-            "--no-write-thumbnail",
-            "--newline",
-            "--progress",
-            "--progress-template",
-            "download:PB %(progress._percent_str)s",
-            "-f",
-            format_id,
-            "-o",
-            str(output_path),
-            url,
-        ]
+
+        def _args() -> list[str]:
+            return [
+                *self.base_args(),
+                "--no-playlist",
+                "--continue",
+                "--fragment-retries",
+                str(self.config.fragment_retries),
+                "--concurrent-fragments",
+                str(self.config.concurrent_fragments),
+                "--no-write-info-json",
+                "--no-write-subs",
+                "--no-write-auto-subs",
+                "--no-write-thumbnail",
+                "--newline",
+                "--progress",
+                "--progress-template",
+                "download:PB %(progress._percent_str)s",
+                "-f",
+                format_id,
+                "-o",
+                str(output_path),
+                url,
+            ]
+
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
-        result = self._run_with_progress(args, output_path.name)
-        if result.returncode != 0:
+        for _attempt in range(2):
+            args = _args()
+            result = self._run_with_progress(args, output_path.name)
+            if result.returncode == 0:
+                break
             # Scan the full stderr for markers (tail only for stored detail).
-            blocked = is_youtube_auth_blocked(result.stderr)
-            if not blocked and is_media_forbidden(result.stderr):
+            strong_block = is_youtube_auth_blocked(result.stderr)
+            forbidden = is_media_forbidden(result.stderr)
+            if (strong_block or forbidden) and self._can_escalate():
+                self._escalate_to_auth("media download blocked")
+                continue  # one retry with cookies (fresh args and URLs)
+            detail = _sanitize_warning(redact(_tail(result.stderr), self._secrets()))
+            if strong_block:
+                blocked = True
+            elif forbidden:
                 self._forbidden_videos.add(video_id)
                 blocked = len(self._forbidden_videos) >= 2
-            detail = _sanitize_warning(redact(_tail(result.stderr), self._secrets()))
+            else:
+                blocked = False
             if blocked:
                 raise YouTubeBlockedError(
                     f"{BLOCKED_HELP} yt-dlp failed for {video_id} format {format_id}: {detail}"
@@ -554,6 +583,13 @@ class YtDlpClient:
 
     def _extract_json(self, extra_args: list[str]) -> dict[str, Any]:
         result = self._run([*self.base_args(), *extra_args])
+        if (
+            result.returncode != 0
+            and is_youtube_auth_blocked(result.stderr + result.stdout)
+            and self._can_escalate()
+        ):
+            self._escalate_to_auth("metadata request blocked")
+            result = self._run([*self.base_args(), *extra_args])
         if result.returncode != 0:
             message = _tail(result.stderr) or result.stdout[-1000:]
             detail = redact(message.strip(), self._secrets())

@@ -280,6 +280,8 @@ class ArchiverRunner:
                 progress("Batch (run)", number, len(records), self.logger)
                 if self._stop_if_blocked(report):
                     break
+                if number < len(records) and not self._pace(report):
+                    break
             self._save_discovery_report(store, report)
             counts = store.counts()
             store.checkpoint()
@@ -362,6 +364,8 @@ class ArchiverRunner:
                 self._resilient(store, None, record.video_id, report, deadline=deadline)
                 progress("All downloads", number, len(records), self.logger)
                 if self._stop_if_blocked(report):
+                    break
+                if number < len(records) and not self._pace(report):
                     break
         report.elapsed_seconds = time.monotonic() - started
         return report
@@ -524,6 +528,20 @@ class ArchiverRunner:
         if not report.blocked:
             return False
         self.logger.error(BLOCKED_HELP)
+        return True
+
+    def _pace(self, report: RunReport) -> bool:
+        """Real-user pacing between videos; False when PAUSE was requested."""
+        delay = self.config.request_delay_seconds
+        if delay <= 0:
+            return True
+        self.logger.debug("Pacing %.1fs between videos", delay)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if self._pause_requested():
+                report.paused = True
+                return False
+            time.sleep(min(1.0, deadline - time.monotonic()))
         return True
 
     def _wait_online(self, report: RunReport, deadline: float | None = None) -> bool:

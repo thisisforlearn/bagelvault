@@ -122,6 +122,12 @@ cookies_file = "cookies.txt"        # exported from a logged-in browser session
 # cookies_from_browser = "firefox"  # alternative: browser yt-dlp reads cookies from
 ```
 
+By default requests start **anonymous** (`anonymous_first = true`) with a
+short pause between videos (`request_delay_seconds`, default 2s) — the
+configured cookies are sent automatically only after YouTube blocks an
+anonymous request, and then for the rest of that session. If even the
+cookie-backed retry is blocked, the batch stops as described above.
+
 For `cookies.txt`: log in to youtube.com, export the cookies with a
 "Get cookies.txt LOCALLY" browser extension, and save the file in the
 project folder. This is the reliable route on Windows: reading Chrome

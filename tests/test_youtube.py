@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from test_config import ROOT
@@ -44,6 +45,7 @@ def test_base_args_passes_cookies_file(tmp_path, logger) -> None:
         config,
         ytdlp_extractor_args="",
         cookies_file=cookies,
+        anonymous_first=False,
         work_dir=(tmp_path / "work").resolve(),
     )
     client = YtDlpClient(config, logger)
@@ -57,12 +59,32 @@ def test_base_args_passes_cookies_from_browser(tmp_path, logger) -> None:
         config,
         ytdlp_extractor_args="",
         cookies_from_browser="firefox",
+        anonymous_first=False,
         work_dir=(tmp_path / "work").resolve(),
     )
     client = YtDlpClient(config, logger)
     args = client.base_args()
     assert args[args.index("--cookies-from-browser") + 1] == "firefox"
     assert "--cookies" not in args
+
+
+def test_anonymous_first_omits_cookies_until_escalation(tmp_path, logger) -> None:
+    config = load_config(ROOT / "config.toml")
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    config = replace(
+        config,
+        ytdlp_extractor_args="",
+        cookies_file=cookies,
+        anonymous_first=True,
+        work_dir=(tmp_path / "work").resolve(),
+    )
+    client = YtDlpClient(config, logger)
+    assert "--cookies" not in client.base_args()
+    assert client._can_escalate()
+    client._escalate_to_auth("test")
+    assert "--cookies" in client.base_args()
+    assert not client._can_escalate()
 
 
 @pytest.mark.parametrize(
@@ -175,3 +197,63 @@ def test_fetch_video_info_bot_block_classified(tmp_path, logger, monkeypatch) ->
     )
     with pytest.raises(YouTubeBlockedError):
         client.fetch_video_info("AbC_-123xyZ")
+
+
+def test_fetch_escalates_to_cookies_and_retries(tmp_path, logger, monkeypatch) -> None:
+    import json
+    import subprocess
+
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, cookies_file=cookies, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    bot = "ERROR: [youtube] AbC_-123xyZ: Sign in to confirm you're not a bot."
+    payload = json.dumps(
+        {
+            "id": "AbC_-123xyZ",
+            "channel_id": config.channel_id,
+            "title": "t",
+            "duration": 10,
+            "description": "d",
+        }
+    )
+    calls: list[list[str]] = []
+
+    def _fake_run(args, timeout=None):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(args, 1, "", bot)
+        return subprocess.CompletedProcess(args, 0, payload, "")
+
+    monkeypatch.setattr(client, "_run", _fake_run)
+    info = client.fetch_video_info("AbC_-123xyZ")
+    assert info["id"] == "AbC_-123xyZ"
+    assert "--cookies" not in calls[0]  # anonymous first
+    assert calls[1][calls[1].index("--cookies") + 1] == str(cookies)  # then cookies
+
+
+def test_download_format_escalates_on_403_and_retries(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("", encoding="utf-8")
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, cookies_file=cookies, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    calls: list[list[str]] = []
+    forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+
+    def _fake_run(args, label):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(args, 1, "", forbidden)
+        output = Path(args[args.index("-o") + 1])
+        output.write_bytes(b"fake-media")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(client, "_run_with_progress", _fake_run)
+    got = client.download_format("AbC_-123xyZ", "140", tmp_path / "audio-140.m4a")
+    assert got.exists()
+    assert "--cookies" not in calls[0]
+    assert "--cookies" in calls[1]

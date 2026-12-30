@@ -21,6 +21,12 @@ cookies_file = ""
 # fails with "Failed to decrypt with DPAPI" (app-bound encryption, yt-dlp
 # issue #10927) — prefer a cookies.txt export (cookies_file above) there.
 cookies_from_browser = ""
+# Real-user mode: requests start anonymous (no cookies sent); the
+# configured cookies above are used automatically only after YouTube
+# blocks an anonymous request, for the rest of that session.
+anonymous_first = true
+# Pause between videos so a batch does not hit YouTube like a bulk scraper.
+request_delay_seconds = 2.0
 
 # Must be true (set locally, not committed) before run/download/upload will
 # touch videos: confirms the creator's written permission for this archive.
