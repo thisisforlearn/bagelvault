@@ -7,13 +7,18 @@ from dataclasses import replace
 
 from test_config import ROOT
 
-from plainbagel_archiver.config import load_config
-from plainbagel_archiver.youtube import YtDlpClient
+from bagelvault.config import load_config
+from bagelvault.youtube import YtDlpClient
 
 
 def test_base_args_include_extractor_args(tmp_path, logger) -> None:
     config = load_config(ROOT / "config.toml")
-    client = YtDlpClient(replace(config, work_dir=(tmp_path / "work").resolve()), logger)
+    config = replace(
+        config,
+        ytdlp_extractor_args="youtube:player_client=default",
+        work_dir=(tmp_path / "work").resolve(),
+    )
+    client = YtDlpClient(config, logger)
     assert "--extractor-args" in " ".join(client.base_args())
 
 

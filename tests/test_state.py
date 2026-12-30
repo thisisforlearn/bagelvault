@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from plainbagel_archiver.state import (
+from bagelvault.state import (
     STATUS_COMPLETE,
     STATUS_FAILED,
     STATUS_LIVE,

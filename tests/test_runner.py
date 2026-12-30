@@ -8,15 +8,15 @@ import os
 
 import pytest
 
-from plainbagel_archiver.archive_org import RemoteState
-from plainbagel_archiver.errors import ArchiverError, LockError
-from plainbagel_archiver.runner import (
+from bagelvault.archive_org import RemoteState
+from bagelvault.errors import ArchiverError, LockError
+from bagelvault.runner import (
     ArchiverRunner,
     RunLock,
     RunReport,
     build_collection_request,
 )
-from plainbagel_archiver.state import DiscoveredVideo, StateStore
+from bagelvault.state import DiscoveredVideo, StateStore
 
 
 def test_run_lock_excludes_concurrent_processes(tmp_path) -> None:
@@ -25,7 +25,9 @@ def test_run_lock_excludes_concurrent_processes(tmp_path) -> None:
         pass
     with RunLock(path):
         assert path.exists()
-    assert not path.exists()
+    # Lock file is kept after exit (OS lock released on close); re-acquiring works.
+    with RunLock(path):
+        assert path.exists()
 
 
 def test_run_lock_replaces_dead_pid(tmp_path) -> None:

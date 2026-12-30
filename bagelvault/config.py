@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, replace
@@ -11,9 +12,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 try:
-    import tomllib
+    import tomllib  # ty: ignore[import-not-found]
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib
+    import tomli as tomllib  # ty: ignore[import-not-found]
 
 from .constants import (
     DEFAULT_ARCHIVER_NAME,
@@ -51,6 +52,7 @@ KNOWN_KEYS = frozenset(
         "collection",
         "identifier_prefix",
         "work_dir",
+        "videos_dir",
         "cookies_file",
         "permission_acknowledged",
         "cleanup_after_upload",
@@ -108,6 +110,7 @@ class AppConfig:
     verify_timeout_seconds: int
     verify_poll_seconds: int
     config_path: Path
+    videos_dir: Path | None = None
 
     @property
     def state_dir(self) -> Path:
@@ -119,7 +122,10 @@ class AppConfig:
 
     @property
     def downloads_dir(self) -> Path:
-        return self.work_dir / "videos"
+        # Default: <project>/videos (sibling of work_dir), never a system temp dir.
+        if self.videos_dir is not None:
+            return self.videos_dir
+        return self.work_dir.parent / "videos"
 
     @property
     def database_path(self) -> Path:
@@ -137,6 +143,7 @@ class AppConfig:
         self,
         *,
         work_dir: Path | None = None,
+        videos_dir: Path | None = None,
         collection: str | None = None,
         cookies_file: Path | None = None,
         permission_acknowledged: bool | None = None,
@@ -147,6 +154,8 @@ class AppConfig:
         changes: dict[str, Any] = {}
         if work_dir is not None:
             changes["work_dir"] = work_dir.expanduser().resolve()
+        if videos_dir is not None:
+            changes["videos_dir"] = videos_dir.expanduser().resolve()
         if collection is not None:
             _validate_identifier(collection, "collection")
             changes["collection"] = collection
@@ -200,8 +209,13 @@ def load_config(path: Path) -> AppConfig:
 
     def number(key: str, default: float, minimum: float = 0.0) -> float:
         value = raw.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < minimum:
-            raise ConfigError(f"{key} must be a number >= {minimum}")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < minimum
+        ):
+            raise ConfigError(f"{key} must be a finite number >= {minimum}")
         return float(value)
 
     def boolean(key: str, default: bool) -> bool:
@@ -212,8 +226,9 @@ def load_config(path: Path) -> AppConfig:
 
     channel_url = text("channel_url")
     parsed = urlparse(channel_url)
-    if parsed.scheme not in {"http", "https"} or not (parsed.hostname or "").endswith(
-        "youtube.com"
+    hostname = parsed.hostname or ""
+    if parsed.scheme not in {"http", "https"} or not (
+        hostname == "youtube.com" or hostname.endswith(".youtube.com")
     ):
         raise ConfigError("channel_url must be a YouTube URL")
     channel_id = text("channel_id")
@@ -256,6 +271,20 @@ def load_config(path: Path) -> AppConfig:
 
     work_dir = Path(text("work_dir")).expanduser()
     work_dir = (base / work_dir).resolve() if not work_dir.is_absolute() else work_dir.resolve()
+
+    # None unless explicitly configured: downloads_dir then derives from the
+    # (possibly overridden) work_dir, so --work-dir moves videos too.
+    videos_dir: Path | None = None
+    if "videos_dir" in raw:
+        videos_value = raw["videos_dir"]
+        if not isinstance(videos_value, str) or not videos_value.strip():
+            raise ConfigError("videos_dir must be a non-empty string")
+        videos_path = Path(videos_value.strip()).expanduser()
+        videos_dir = (
+            (base / videos_path).resolve()
+            if not videos_path.is_absolute()
+            else videos_path.resolve()
+        )
 
     cookies_file_value = raw.get("cookies_file", "")
     if not isinstance(cookies_file_value, str):
@@ -310,6 +339,7 @@ def load_config(path: Path) -> AppConfig:
         ),
         verify_poll_seconds=integer("verify_poll_seconds", DEFAULT_VERIFY_POLL, minimum=5),
         config_path=resolved,
+        videos_dir=videos_dir,
     )
     return config
 

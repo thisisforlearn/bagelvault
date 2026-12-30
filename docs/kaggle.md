@@ -6,12 +6,13 @@ Enable internet for the notebook (Kaggle may require phone verification). Upload
 this repository as a private dataset, then copy it into writable working storage:
 
 ```bash
-cp -r /kaggle/input/plainbagel-archiver/arch-yt /kaggle/working/arch-yt
+cp -r /kaggle/input/<your-bagelvault-dataset>/bagelvault /kaggle/working/bagelvault
 ```
 
-The notebook expects `/kaggle/working/arch-yt` or a `PLAINBAGEL_PROJECT`
-environment variable. Running `pip install -e .` from a read-only input dataset
-will fail.
+The notebook expects `/kaggle/working/bagelvault`. Running `pip install -e .`
+from a read-only input dataset will fail, so always copy to `/kaggle/working`
+first. The cell (`kaggle/cell.txt`) automates this copy and sets
+`permission_acknowledged = true` in that working copy only.
 
 ## Secrets
 
@@ -39,10 +40,10 @@ attached dataset. Avoid using `/kaggle/temp` for state that must survive.
 ## Suggested first run
 
 ```bash
-python -m plainbagel_archiver doctor
-python -m plainbagel_archiver discover
-python -m plainbagel_archiver run --limit 1 --only-id OjyPy_4eVdw
-python -m plainbagel_archiver verify --only-id OjyPy_4eVdw
+python -m bagelvault doctor
+python -m bagelvault discover
+python -m bagelvault run --batch 1 --only-id OjyPy_4eVdw
+python -m bagelvault verify --only-id OjyPy_4eVdw
 ```
 
 Inspect the item on archive.org before starting a larger batch. The default

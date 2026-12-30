@@ -22,19 +22,43 @@ from .formats import build_archive_plan
 from .logging_utils import configure_logging, redact
 from .media import tool_versions
 from .metadata import make_item_identifier
+from .net import HEALTH_QUORUM, check_hosts, clear_awake
 from .runner import ArchiverRunner, RunOptions, build_collection_request
 from .state import StateStore
 from .utils import atomic_write_text, disk_free_gib, human_bytes, utc_iso
 from .youtube import YtDlpClient
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1, got {number}")
+    return number
+
+
+def _effective_limit(args: argparse.Namespace, default: int | None = None) -> int | None:
+    if args.batch is not None and args.limit is not None:
+        raise ArchiverError("--batch and --limit are aliases; pass only one of them")
+    return (
+        args.batch
+        if args.batch is not None
+        else (args.limit if args.limit is not None else default)
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="plainbagel-archive",
+        prog="bagelvault",
         description="Resumable Internet Archive preservation pipeline for The Plain Bagel.",
     )
     parser.add_argument("--config", default="config.toml", help="Path to config.toml")
     parser.add_argument("--work-dir", type=Path, help="Override work directory")
+    parser.add_argument(
+        "--videos-dir", type=Path, help="Override videos directory (default: <project>/videos)"
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -66,23 +90,31 @@ def build_parser() -> argparse.ArgumentParser:
         ("upload", "Upload all downloaded videos"),
     ):
         batch = subparsers.add_parser(name, help=help_text)
-        batch.add_argument("--limit", type=int, help="Process at most this many videos")
+        batch.add_argument("--limit", type=_positive_int, help="Process at most this many videos")
+        batch.add_argument("--batch", type=_positive_int, help="Alias for --limit (batch size)")
         batch.add_argument("--only-id", action="append", default=[], metavar="VIDEO_ID")
         if name == "download":
             batch.add_argument("--skip-discover", action="store_false", dest="discover")
             batch.add_argument("--cookies", type=Path, help="yt-dlp cookies file")
-            batch.add_argument("--session-minutes", type=int)
+            batch.add_argument("--session-minutes", type=_positive_int)
         else:
             batch.add_argument("--force", action="store_true")
-            batch.add_argument("--no-cleanup", action="store_false", dest="cleanup")
+            batch.add_argument("--no-cleanup", action="store_false", dest="cleanup", default=None)
 
     subparsers.add_parser("compare", help="Compare channel, local folder and archive.org")
     auto = subparsers.add_parser("auto", help="Run unattended until paused")
-    auto.add_argument("--batch", type=int, default=5, help="Videos per cycle")
-    auto.add_argument("--interval", type=int, default=360, help="Minutes between channel checks")
+    auto.add_argument("--batch", type=_positive_int, default=5, help="Videos per cycle")
+    auto.add_argument(
+        "--interval", type=_positive_int, default=360, help="Minutes between channel checks"
+    )
 
     run = subparsers.add_parser("run", help="Archive pending public videos")
-    run.add_argument("--limit", type=int, help="Process at most this many candidates")
+    run.add_argument("--limit", type=_positive_int, help="Process at most this many candidates")
+    run.add_argument(
+        "--batch",
+        type=_positive_int,
+        help="Videos in this batch (default: 10; stops cleanly after the batch)",
+    )
     run.add_argument(
         "--only-id",
         action="append",
@@ -102,12 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check archive.org for every candidate before downloading",
     )
     run.add_argument("--collection", help="Override the archive.org collection")
-    run.add_argument("--session-minutes", type=int, help="Override session time budget")
+    run.add_argument("--session-minutes", type=_positive_int, help="Override session time budget")
     run.add_argument("--cookies", type=Path, help="Override yt-dlp cookies file")
     run.add_argument(
         "--no-cleanup",
         action="store_false",
         dest="cleanup",
+        default=None,
         help="Keep local media after a successful upload",
     )
     run.add_argument(
@@ -176,8 +209,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     for stream in (sys.stdout, sys.stderr):
         # Windows consoles/pipes may not be able to print every video title
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace")
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -212,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             runner = ArchiverRunner(config, logger)
             options = RunOptions(
                 discover=getattr(args, "discover", False),
-                limit=args.limit,
+                limit=_effective_limit(args, default=10 if args.command == "download" else None),
                 only_ids=tuple(args.only_id),
                 force=getattr(args, "force", False),
             )
@@ -220,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             done = report.downloaded if args.command == "download" else report.completed
             print(
                 f"{args.command}ed={done} skipped={report.skipped} failed={report.failed} "
+                f"paused={report.paused} session_exhausted={report.session_exhausted} "
                 f"disk_low={report.disk_low}"
             )
             return 1 if report.failed else 0
@@ -239,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             options = RunOptions(
                 discover=args.discover,
-                limit=args.limit,
+                limit=_effective_limit(args, default=10),
                 only_ids=tuple(args.only_id),
                 reconcile=args.reconcile,
                 reuse_cached_info=args.reuse_info,
@@ -256,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"unavailable={report.unavailable} paused={report.paused} "
                     f"session_exhausted={report.session_exhausted}"
                 )
-            return 0
+            return 1 if report.failed else 0
         if args.command == "verify":
             report = ArchiverRunner(config, logger).verify_all(tuple(args.only_id))
             if args.as_json:
@@ -304,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("Unexpected failure")
         print(f"unexpected error: {message}", file=sys.stderr)
         return 1
+    finally:
+        clear_awake()
     parser.error("unknown command")
     return 2
 
@@ -424,9 +461,11 @@ def _load_config(args: argparse.Namespace) -> AppConfig:
     overrides = {}
     if args.work_dir is not None:
         overrides["work_dir"] = args.work_dir
+    if getattr(args, "videos_dir", None) is not None:
+        overrides["videos_dir"] = args.videos_dir
     if getattr(args, "collection", None):
         overrides["collection"] = args.collection
-    if getattr(args, "session_minutes", None):
+    if getattr(args, "session_minutes", None) is not None:
         overrides["session_minutes"] = args.session_minutes
     if getattr(args, "cookies", None):
         overrides["cookies_file"] = args.cookies
@@ -536,7 +575,12 @@ def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
         add("collection", exists, f"{config.collection} exists={exists}")
     except ArchiverError as exc:
         add("collection", False, str(exc))
-    free_gib = disk_free_gib(config.work_dir)
+    try:
+        config.downloads_dir.mkdir(parents=True, exist_ok=True)
+        free_gib = disk_free_gib(config.downloads_dir)
+    except OSError as exc:
+        free_gib = 0.0
+        add("videos directory", False, f"cannot create/use {config.downloads_dir}: {exc}")
     add(
         "disk",
         free_gib >= config.min_free_gb,
@@ -550,6 +594,19 @@ def _doctor(config: AppConfig, logger: logging.Logger, as_json: bool) -> int:
     except Exception as exc:
         add("state database", False, str(exc))
     add("work directory", True, str(config.work_dir))
+    add(
+        "videos directory writable",
+        os.access(config.downloads_dir, os.W_OK),
+        str(config.downloads_dir),
+    )
+    results = check_hosts()
+    reachable = [host for host, ok in sorted(results.items()) if ok]
+    add(
+        "internet",
+        len(reachable) >= HEALTH_QUORUM,
+        f"reachable: {', '.join(reachable) or 'none'} "
+        f"({len(reachable)}/{len(results)} health servers, need {HEALTH_QUORUM})",
+    )
 
     if as_json:
         _print_json({"ok": all(bool(check["ok"]) for check in checks), "checks": checks})

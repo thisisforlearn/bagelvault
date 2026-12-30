@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from plainbagel_archiver.config import load_config, load_credentials
-from plainbagel_archiver.errors import ConfigError
+from bagelvault.config import load_config, load_credentials
+from bagelvault.errors import ConfigError
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,7 +23,10 @@ def test_loads_project_config() -> None:
     assert config.collection == "opensource_movies"
     assert config.tabs == ("videos", "shorts", "streams")
     assert config.work_dir.is_absolute()
-    assert config.permission_acknowledged
+    # Shipped config does not pre-acknowledge creator permission.
+    assert config.permission_acknowledged is False
+    # videos_dir omitted in shipped config: derived beside work_dir.
+    assert config.downloads_dir == config.work_dir.parent / "videos"
     assert config.upload_timeout_seconds >= 1800
 
 
@@ -52,13 +55,14 @@ def test_invalid_override_collection() -> None:
 
 def test_extractor_args_parsed_from_project_config() -> None:
     config = load_config(ROOT / "config.toml")
-    assert config.ytdlp_extractor_args.startswith("youtube:player_client=")
+    # Shipped empty = yt-dlp default client (tv_simply/android_vr now 403).
+    assert config.ytdlp_extractor_args == ""
 
 
 def test_extractor_args_optional_and_normalised(tmp_path) -> None:
     source = (ROOT / "config.toml").read_text(encoding="utf-8")
     source = source.replace(
-        'ytdlp_extractor_args = "youtube:player_client=tv_simply,android_vr,web_safari"',
+        'ytdlp_extractor_args = ""',
         "",
     )
     path = tmp_path / "config.toml"
@@ -70,7 +74,7 @@ def test_extractor_args_optional_and_normalised(tmp_path) -> None:
 def test_extractor_args_must_contain_colon(tmp_path) -> None:
     source = (ROOT / "config.toml").read_text(encoding="utf-8")
     source = source.replace(
-        'ytdlp_extractor_args = "youtube:player_client=tv_simply,android_vr,web_safari"',
+        'ytdlp_extractor_args = ""',
         'ytdlp_extractor_args = "not-a-valid-arg"',
     )
     path = tmp_path / "config.toml"
@@ -82,7 +86,7 @@ def test_extractor_args_must_contain_colon(tmp_path) -> None:
 def test_extractor_args_rejects_non_string(tmp_path) -> None:
     source = (ROOT / "config.toml").read_text(encoding="utf-8")
     source = source.replace(
-        'ytdlp_extractor_args = "youtube:player_client=tv_simply,android_vr,web_safari"',
+        'ytdlp_extractor_args = ""',
         "ytdlp_extractor_args = 5",
     )
     path = tmp_path / "config.toml"

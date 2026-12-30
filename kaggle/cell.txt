@@ -13,12 +13,10 @@ import zipfile
 #   PB_CLIENTS         override yt-dlp clients, e.g.
 #                      "youtube:player_client=tv_simply,android_vr,web_safari"
 #   PB_SESSION_MINUTES session budget in minutes (default 660 = 11h of the 12h cap)
-#   LITERAL_IA_*       only used when Kaggle Secrets are missing
-LITERAL_IA_ACCESS_KEY = ""
-LITERAL_IA_SECRET_KEY = ""
+# IA keys come ONLY from Kaggle Secrets (never paste keys into this tracked file).
 
-PROJECT = pathlib.Path("/kaggle/working/arch-yt")
-WORK = pathlib.Path("/kaggle/working/plainbagel-work")
+PROJECT = pathlib.Path("/kaggle/working/bagelvault")
+WORK = pathlib.Path("/kaggle/working/bagelvault-work")
 STATE_DB = WORK / "state" / "archive.sqlite3"
 
 
@@ -61,9 +59,9 @@ else:
         p
         for p in glob.glob("/kaggle/input/**/*.zip", recursive=True)
         + glob.glob("/kaggle/input/**/*.ZIP", recursive=True)
-        if "plainbagel" in p.lower()
+        if "bagelvault" in p.lower()
     ]
-    zips.sort(key=lambda p: ("plainbagel-archiver" not in p.lower(), p))
+    zips.sort()
     if zips:
         zip_path = zips[0]
         print(f"using zip: {zip_path}")
@@ -89,8 +87,8 @@ else:
             step_fail(
                 "no project found",
                 "attach the dataset: right-hand 'Add input' panel -> search "
-                "'plainbagel-archiver' -> use it. If it is attached, upload the zip "
-                "again to https://www.kaggle.com/datasets/nekomeowfm/plainbagel-archiver",
+                "'bagelvault' -> use it. If it is attached, upload the newest "
+                "bagelvault.zip as a new version of that dataset",
             )
             raise SystemExit(1)
 
@@ -111,7 +109,7 @@ if result.returncode != 0:
     step_fail("pip install -e .", f"exit {result.returncode}; will fall back to sys.path")
     sys.path.insert(0, str(PROJECT))
 else:
-    step_ok("plainbagel-archiver installed editable")
+    step_ok("bagelvault installed editable")
 
 banner("STEP 3/6 - ffmpeg")
 if shutil.which("ffmpeg"):
@@ -144,19 +142,14 @@ try:
     os.environ["IA_SECRET_KEY"] = secrets.get_secret("IA_SECRET_KEY")
     step_ok("IA keys loaded from Kaggle Secrets")
 except Exception as exc:  # noqa: BLE001
-    if LITERAL_IA_ACCESS_KEY and LITERAL_IA_SECRET_KEY:
-        os.environ["IA_ACCESS_KEY"] = LITERAL_IA_ACCESS_KEY
-        os.environ["IA_SECRET_KEY"] = LITERAL_IA_SECRET_KEY
-        step_ok("IA keys loaded from the literal fallback block in this cell")
-    else:
-        print()
-        step_fail(
-            "load Secrets",
-            f"{exc}. Add the two secrets in the notebook's Add-ons panel "
-            "(names exactly IA_ACCESS_KEY and IA_SECRET_KEY), or paste them into "
-            "LITERAL_IA_* at the top of this cell, then run again.",
-        )
-        raise SystemExit(1)
+    print()
+    step_fail(
+        "load Secrets",
+        f"{exc}. Add the two secrets in the notebook's Add-ons panel "
+        "(names exactly IA_ACCESS_KEY and IA_SECRET_KEY), then run again. "
+        "Never paste keys into this cell/source file.",
+    )
+    raise SystemExit(1)
 
 banner("STEP 5/6 - resume last session state if available")
 print(show_state("state before this session"))
@@ -164,7 +157,7 @@ if STATE_DB.exists():
     step_ok("local state already exists", str(STATE_DB))
 else:
     previous = sorted(
-        glob.glob("/kaggle/input/**/plainbagel-work/state/archive.sqlite3", recursive=True)
+        glob.glob("/kaggle/input/**/bagelvault-work/state/archive.sqlite3", recursive=True)
         + glob.glob("/kaggle/input/**/archive.sqlite3", recursive=True)
     )
     if previous:
@@ -238,7 +231,7 @@ if desired_clients:
         step_fail(
             "yt-dlp clients override",
             "config.toml in the delivered zip has no ytdlp_extractor_args key; "
-            "upload the newest plainbagel-archiver.zip as a new dataset version",
+            "upload the newest bagelvault.zip as a new dataset version",
         )
 
 session_minutes = os.environ.get("PB_SESSION_MINUTES", "").strip() or "660"
@@ -248,7 +241,7 @@ def archiver(*args, capture=False):
     command = [
         sys.executable,
         "-m",
-        "plainbagel_archiver",
+        "bagelvault",
         "--config",
         str(PROJECT / "config.toml"),
         "--work-dir",
@@ -260,6 +253,17 @@ def archiver(*args, capture=False):
         return subprocess.run(command, capture_output=True, text=True, check=False)
     return subprocess.run(command, check=False)
 
+
+# This copied project is the maintainer's own working copy: acknowledge the
+# creator permission locally (the shipped config.toml leaves it false).
+cfg_path = PROJECT / "config.toml"
+cfg_text = cfg_path.read_text(encoding="utf-8")
+if "permission_acknowledged = false" in cfg_text:
+    cfg_path.write_text(
+        cfg_text.replace("permission_acknowledged = false", "permission_acknowledged = true"),
+        encoding="utf-8",
+    )
+    step_ok("permission_acknowledged set true in this working copy")
 
 doctor = archiver("doctor")
 if doctor.returncode != 0:
@@ -281,11 +285,14 @@ if not pb_limit:
         done = 0
     pb_limit = "" if done > 0 else "5"
 limit_args: list[str] = []
-if pb_limit:
-    limit_args = ["--limit", pb_limit]
+if pb_limit.lower() == "all":
+    limit_args = ["--batch", "100000"]
+    print("this session: processing all pending videos (bounded by session budget)")
+elif pb_limit:
+    limit_args = ["--batch", pb_limit]
     print(f"this session: processing up to {pb_limit} video(s)")
 else:
-    print("existing progress detected; running full batch until the session budget")
+    print("existing progress detected; running the default batch of 10")
 print(f"session budget: {session_minutes} minutes")
 
 run = archiver(
@@ -308,7 +315,7 @@ print(show_state("state after this session"))
 
 banner("WHAT TO DO NEXT")
 if run.returncode == 0:
-    print("1. Click 'Save Version' so /kaggle/working/plainbagel-work is stored in output.")
+    print("1. Click 'Save Version' so /kaggle/working/bagelvault-work is stored in output.")
     print("2. Next session: rerun this cell; it auto-restores state from the last output.")
     print("3. Once enough items exist, ask archive.org for a dedicated collection.")
 else:
@@ -320,14 +327,14 @@ else:
           "visit https://www.youtube.com/robots.txt, then export youtube.com cookies "
           "with the extension")
     print("  d. upload the file AS-IS into your Kaggle dataset "
-          "(https://www.kaggle.com/datasets/nekomeowfm/plainbagel-archiver, 'New version'), "
+          "(the bagelvault dataset you attached, 'New version'), "
           "and refresh the notebook's input panel to pick up the new version")
     print("  e. re-run this cell; it will pick up the cookie file automatically")
     print("If instead every failure says SpeedDown/429 from archive.org, decrease "
           "PB_SESSION_MINUTES or wait a while, then re-run.")
     print("If a later rerun reports that failed records are past their attempt limit, run "
           "this in a separate cell once cookies are working:")
-    print("  !python3 -m plainbagel_archiver --config /kaggle/working/arch-yt/config.toml "
-          "--work-dir /kaggle/working/plainbagel-work reset-failed")
+    print("  !python3 -m bagelvault --config /kaggle/working/bagelvault/config.toml "
+          "--work-dir /kaggle/working/bagelvault-work reset-failed")
 print("project:", PROJECT)
 print("workDir:", WORK)

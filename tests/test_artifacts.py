@@ -8,10 +8,10 @@ import shutil
 
 import pytest
 
-from plainbagel_archiver.artifacts import BundleBuilder, remove_video_workdir
-from plainbagel_archiver.errors import MediaError
-from plainbagel_archiver.formats import ArchivePlan, AudioFormat, RenditionPlan, VideoFormat
-from plainbagel_archiver.youtube import AuxiliaryFiles
+from bagelvault.artifacts import BundleBuilder, remove_video_workdir
+from bagelvault.errors import MediaError
+from bagelvault.formats import ArchivePlan, AudioFormat, RenditionPlan, VideoFormat
+from bagelvault.youtube import AuxiliaryFiles
 
 pytestmark = pytest.mark.ffmpeg
 

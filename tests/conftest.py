@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from plainbagel_archiver.config import AppConfig, load_config
+from bagelvault.config import AppConfig, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,6 +22,7 @@ def app_config(tmp_path: Path) -> AppConfig:
     return replace(
         config,
         work_dir=(tmp_path / "work").resolve(),
+        videos_dir=(tmp_path / "videos").resolve(),
         min_free_gb=0.0,
         cleanup_after_upload=False,
     )
@@ -29,7 +30,7 @@ def app_config(tmp_path: Path) -> AppConfig:
 
 @pytest.fixture
 def logger() -> logging.Logger:
-    value = logging.getLogger("plainbagel.tests")
+    value = logging.getLogger("bagelvault.tests")
     value.setLevel(logging.DEBUG)
     value.addHandler(logging.NullHandler())
     value.propagate = False

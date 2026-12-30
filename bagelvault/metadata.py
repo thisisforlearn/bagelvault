@@ -268,7 +268,7 @@ def build_item_metadata(
         "archive_manifest_file": "archive-manifest.json",
         "checksum_file": "SHA256SUMS",
         "capture_date": captured_at,
-        "capture_software": "yt-dlp + ffmpeg via plainbagel-archiver",
+        "capture_software": "yt-dlp + ffmpeg via bagelvault",
         "notes": (
             "Non-commercial preservation copy. Copyright remains with the creator. "
             "Not public domain. Full permission correspondence is held privately "

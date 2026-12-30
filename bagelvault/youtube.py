@@ -12,8 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any
 from urllib.parse import urlparse
 
@@ -165,8 +168,10 @@ class YtDlpClient:
                 title = str(item.get("title") or "").strip()
                 duration = item.get("duration")
                 if isinstance(duration, float):
-                    duration = int(duration)
-                if not isinstance(duration, int):
+                    duration = (
+                        int(duration) if duration == duration and duration != float("inf") else None
+                    )
+                if not isinstance(duration, int) or isinstance(duration, bool):
                     duration = None
                 upload_date = item.get("upload_date")
                 if not isinstance(upload_date, str) or not re.fullmatch(r"\d{8}", upload_date):
@@ -251,12 +256,9 @@ class YtDlpClient:
         expected_ext: str | None = None,
     ) -> Path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        if (
-            output_path.exists()
-            and output_path.stat().st_size > 0
-            and (expected_ext is None or output_path.suffix.lstrip(".") == expected_ext)
-        ):
-            return output_path
+        # No "exists => complete" shortcut: let yt-dlp --continue verify or
+        # resume the file itself. A truncated file with a valid header must
+        # never be trusted on size alone (artifacts re-probes duration too).
         url = WATCH_URL.format(video_id=video_id)
         args = [
             *self.base_args(),
@@ -321,19 +323,34 @@ class YtDlpClient:
         if not thumbnails:
             warnings.append("No thumbnail metadata was provided by YouTube")
             return None
-        thumbnails.sort(
-            key=lambda item: (
-                int(item.get("width") or 0) * int(item.get("height") or 0),
-                int(item.get("preference") or 0),
-            ),
-            reverse=True,
-        )
+
+        def _thumb_rank(item: dict[str, Any]) -> tuple[int, int]:
+            def _num(value: object) -> int:
+                if isinstance(value, bool):
+                    return 0
+                if isinstance(value, (int, float)):
+                    return int(value)
+                if isinstance(value, str):
+                    try:
+                        return int(float(value))
+                    except ValueError:
+                        return 0
+                return 0
+
+            return (
+                _num(item.get("width")) * _num(item.get("height")),
+                _num(item.get("preference")),
+            )
+
+        thumbnails.sort(key=_thumb_rank, reverse=True)
         selected = thumbnails[0]
         url = selected.get("url")
         if not isinstance(url, str) or not url.startswith("https://"):
             warnings.append("Thumbnail URL was invalid")
             return None
         raw_path = destination / "thumbnail.jpg"
+        if raw_path.exists() and raw_path.stat().st_size > 0:
+            return raw_path  # cached from a previous attempt
         try:
             content = self._http_get(url, max_bytes=30 * 1024 * 1024)
             if content[:3] == b"\xff\xd8\xff":
@@ -348,35 +365,44 @@ class YtDlpClient:
             warnings.append("Thumbnail could not be converted to JPEG")
             return None
         except Exception as exc:
-            warnings.append(f"Thumbnail download failed: {exc}")
+            warnings.append(f"Thumbnail download failed: {_sanitize_warning(exc)}")
             return None
 
     def _convert_thumbnail(self, source: Path, target: Path) -> Path | None:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             return None
-        result = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(source),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                str(target),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+        temp_target = target.with_name(target.name + ".tmp.jpg")
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(temp_target),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=NO_WINDOW,
+                timeout=120,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            temp_target.unlink(missing_ok=True)
             return None
+        if result.returncode != 0 or not temp_target.exists() or temp_target.stat().st_size == 0:
+            temp_target.unlink(missing_ok=True)
+            return None
+        temp_target.replace(target)
         return target
 
     def _download_subtitles(
@@ -409,14 +435,21 @@ class YtDlpClient:
                 if not isinstance(url, str) or not url.startswith("https://"):
                     continue
                 extension = str(track.get("ext") or "vtt")
+                if not re.fullmatch(r"[a-z0-9]{1,8}", extension):
+                    extension = "vtt"
                 safe_language = re.sub(r"[^A-Za-z0-9._-]+", "_", language)
                 output = destination / f"captions-{kind}.{safe_language}.{extension}"
+                if output.exists() and output.stat().st_size > 0:
+                    outputs.append(output)  # cached from a previous attempt
+                    continue
                 try:
                     content = self._http_get(url, max_bytes=50 * 1024 * 1024)
                     atomic_write_bytes(output, content)
                     outputs.append(output)
                 except Exception as exc:
-                    warnings.append(f"{kind} captions for {language} failed: {exc}")
+                    warnings.append(
+                        f"{kind} captions for {language} failed: {_sanitize_warning(exc)}"
+                    )
         if not outputs:
             warnings.append("No matching English captions were available")
         return outputs
@@ -428,7 +461,11 @@ class YtDlpClient:
                 with self.http.get(url, stream=True, timeout=(30, 120)) as response:
                     response.raise_for_status()
                     declared = response.headers.get("Content-Length")
-                    if declared and int(declared) > max_bytes:
+                    try:
+                        declared_size = int(declared) if declared else 0
+                    except ValueError:
+                        declared_size = 0
+                    if declared_size > max_bytes:
                         raise DownloadError(
                             f"Remote file is larger than the {max_bytes} byte limit"
                         )
@@ -442,11 +479,16 @@ class YtDlpClient:
                             raise DownloadError(f"Remote file exceeded the {max_bytes} byte limit")
                         chunks.append(chunk)
                     return b"".join(chunks)
+            except DownloadError:
+                raise  # size-limit failures are deterministic; do not retry
             except Exception as exc:
                 last_error = exc
                 if attempt < 3:
-                    self.logger.debug("HTTP retry %d for %s: %s", attempt, url, exc)
-        raise DownloadError(f"HTTP download failed: {last_error}")
+                    self.logger.debug(
+                        "HTTP retry %d for %s: %s", attempt, _sanitize_warning(url), exc
+                    )
+                    time.sleep(2**attempt)
+        raise DownloadError(f"HTTP download failed: {_sanitize_warning(last_error)}")
 
     def _extract_json(self, extra_args: list[str]) -> dict[str, Any]:
         result = self._run([*self.base_args(), *extra_args])
@@ -461,9 +503,9 @@ class YtDlpClient:
             ) from exc
 
     def _run(
-        self, args: list[str], timeout: float | None = None
+        self, args: list[str], timeout: float | None = 900
     ) -> subprocess.CompletedProcess[str]:
-        self.logger.debug("Running yt-dlp: %s", " ".join(args))
+        self.logger.debug("Running yt-dlp: %s", _redacted_command(args))
         try:
             process = subprocess.Popen(
                 args,
@@ -480,7 +522,7 @@ class YtDlpClient:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
-            stdout, stderr = process.communicate()
+            process.wait()
             raise EnumerationError(f"yt-dlp timed out after {timeout} seconds") from None
         except KeyboardInterrupt:
             process.terminate()
@@ -488,11 +530,18 @@ class YtDlpClient:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
             raise
         if stderr:
             for line in stderr.splitlines()[-8:]:
                 self.logger.debug("yt-dlp: %s", redact(line, self._secrets()))
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+    # No yt-dlp output for this long = stalled connection; kill and let the
+    # caller's retry resume from the .part file instead of hanging forever.
+    DOWNLOAD_STALL_SECONDS = 600
+    # Absolute cap even if progress lines keep trickling (KB/s for days).
+    DOWNLOAD_MAX_SECONDS = 6 * 3600
 
     def _run_with_progress(self, args: list[str], label: str) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors:
@@ -505,17 +554,75 @@ class YtDlpClient:
                 errors="replace",
                 creationflags=NO_WINDOW,
             )
+            lines: Queue[str | None] = Queue()
+
+            def _reader() -> None:
+                try:
+                    if process.stdout is not None:
+                        for line in process.stdout:
+                            lines.put(line)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    lines.put(None)
+
+            reader = threading.Thread(target=_reader, daemon=True)
+            reader.start()
+            stalled = False
             try:
-                for line in process.stdout:
+                started_at = time.monotonic()
+                last_output = started_at
+                while True:
+                    try:
+                        line = lines.get(timeout=30)
+                    except Empty:
+                        if process.poll() is not None:
+                            break
+                        if time.monotonic() - started_at > self.DOWNLOAD_MAX_SECONDS:
+                            self.logger.warning(
+                                "yt-dlp download of %s exceeded %ds total; killing it (resumable)",
+                                label,
+                                self.DOWNLOAD_MAX_SECONDS,
+                            )
+                            process.kill()
+                            stalled = True
+                            break
+                        if time.monotonic() - last_output > self.DOWNLOAD_STALL_SECONDS:
+                            self.logger.warning(
+                                "yt-dlp stalled for %ds on %s; killing it (resumable)",
+                                self.DOWNLOAD_STALL_SECONDS,
+                                label,
+                            )
+                            process.kill()
+                            stalled = True
+                            break
+                        continue
+                    if line is None:
+                        break
+                    last_output = time.monotonic()
+                    if last_output - started_at > self.DOWNLOAD_MAX_SECONDS:
+                        self.logger.warning(
+                            "yt-dlp download of %s exceeded %ds total; killing it (resumable)",
+                            label,
+                            self.DOWNLOAD_MAX_SECONDS,
+                        )
+                        process.kill()
+                        stalled = True
+                        break
                     match = re.match(r"PB\s+([\d.]+)%", line)
                     if match:
-                        progress(label, float(match.group(1)), 100)
+                        progress(label, float(match.group(1)), 100, self.logger)
                 process.wait()
             except BaseException:
                 process.kill()
+                process.wait()
                 raise
             errors.seek(0)
-            return subprocess.CompletedProcess(args, process.returncode, "", errors.read())
+            stderr_text = errors.read()
+            if stalled:
+                stderr_text += "\nyt-dlp stalled (no output); killed for resume-retry"
+                return subprocess.CompletedProcess(args, -1, "", stderr_text)
+            return subprocess.CompletedProcess(args, process.returncode, "", stderr_text)
 
     def _secrets(self) -> list[str]:
         return [os.environ.get(name, "") for name in ("IA_ACCESS_KEY", "IA_SECRET_KEY")]
@@ -547,4 +654,31 @@ def _tail(value: str, limit: int = 2000) -> str:
 
 def validate_youtube_url(url: str) -> bool:
     parsed = urlparse(url)
-    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").endswith("youtube.com")
+    hostname = parsed.hostname or ""
+    return parsed.scheme in {"http", "https"} and (
+        hostname == "youtube.com" or hostname.endswith(".youtube.com")
+    )
+
+
+def _sanitize_warning(value: object) -> str:
+    """Strip URLs (signed googlevideo URLs carry expiring tokens) from text
+    that may end up in published manifests/logs."""
+    text = str(value)
+    return re.sub(r"https?://\S+", "<url>", text)
+
+
+def _redacted_command(args: list[str]) -> str:
+    """Join argv for debug logs without cookie paths or token-like values."""
+    safe: list[str] = []
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            safe.append("<cookies-file>")
+            skip_next = False
+            continue
+        if arg == "--cookies":
+            safe.append(arg)
+            skip_next = True
+            continue
+        safe.append(re.sub(r"(token=)[^,}\s]+", r"\1<redacted>", arg))
+    return " ".join(safe)

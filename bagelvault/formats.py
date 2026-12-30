@@ -51,6 +51,7 @@ class VideoFormat:
     has_audio: bool
     format_note: str
     language: str | None
+    filesize_exact: bool = True
 
     @property
     def pixels(self) -> int:
@@ -200,7 +201,8 @@ def build_archive_plan(info: dict[str, Any]) -> ArchivePlan:
             fallback_reason=reason,
         )
         renditions_by_slot[slot] = rendition
-        warnings.append(reason)
+        if reason:
+            warnings.append(reason)
 
     for rendition in list(renditions_by_slot.values()):
         if rendition.video.codec != rendition.requested_codec:
@@ -383,6 +385,7 @@ def _video_formats(raw_formats: list[Any]) -> list[VideoFormat]:
                 fps=_float_or_none(raw.get("fps")),
                 tbr=_float_or_none(raw.get("tbr")),
                 filesize=_int_or_none(raw.get("filesize") or raw.get("filesize_approx")),
+                filesize_exact=raw.get("filesize") is not None,
                 has_audio=acodec != "none",
                 format_note=str(raw.get("format_note") or ""),
                 language=str(raw.get("language") or "") or None,

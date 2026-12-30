@@ -7,8 +7,8 @@ import subprocess
 
 import pytest
 
-from plainbagel_archiver.errors import MediaError
-from plainbagel_archiver.media import (
+from bagelvault.errors import MediaError
+from bagelvault.media import (
     mux_rendition,
     probe_media,
     validate_media,

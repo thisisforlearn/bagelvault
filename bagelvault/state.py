@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import StateError
+from .logging_utils import redact
 from .utils import utc_iso
 
 SCHEMA_VERSION = 1
@@ -84,13 +85,35 @@ class StateStore:
         try:
             connection = sqlite3.connect(self.path, timeout=30)
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
+            mode_row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                connection.close()
+                raise StateError(
+                    f"State database {self.path} does not support WAL mode "
+                    f"(got {mode_row[0] if mode_row else 'none'}); "
+                    "move work/ onto a local filesystem"
+                )
+            # FULL (not NORMAL): a power cut must not lose the last commits,
+            # e.g. mark_complete right before local files are deleted.
+            connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=30000")
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or str(integrity[0]).lower() != "ok":
+                connection.close()
+                raise StateError(
+                    f"State database {self.path} failed integrity_check: "
+                    f"{integrity[0] if integrity else 'no result'}"
+                )
             self._connection = connection
-            self._migrate()
+            try:
+                self._migrate()
+            except BaseException:
+                connection.close()
+                self._connection = None
+                raise
         except sqlite3.Error as exc:
+            self._connection = None
             raise StateError(f"Could not open state database {self.path}: {exc}") from exc
 
     def close(self) -> None:
@@ -222,7 +245,9 @@ class StateStore:
             WHERE status IN ({statuses})
               AND (attempts < ? OR status IN ('live', 'upcoming'))
         """
-        ids = list(only_ids or [])
+        ids = list(only_ids) if only_ids is not None else []
+        if only_ids is not None and not ids:
+            return []  # explicit empty selection = no candidates, never "everything"
         if ids:
             placeholders = ",".join("?" for _ in ids)
             sql += f" AND video_id IN ({placeholders})"
@@ -379,5 +404,11 @@ def _record(row: sqlite3.Row) -> VideoRecord:
 def _short_error(error: str | None, limit: int = 4000) -> str | None:
     if error is None:
         return None
-    value = error.strip()
+    # Redact at rest: last_error is persisted in the DB, bypassing log filters.
+    import os
+
+    value = redact(
+        error.strip(),
+        [os.environ.get("IA_ACCESS_KEY", ""), os.environ.get("IA_SECRET_KEY", "")],
+    )
     return value[:limit] if value else None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from plainbagel_archiver.compare import check_local, classify_remote
+from bagelvault.compare import check_local, classify_remote
 
 
 def test_local_and_remote_hashes(tmp_path) -> None:

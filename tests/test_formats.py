@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from plainbagel_archiver.errors import FormatSelectionError
-from plainbagel_archiver.formats import build_archive_plan
+from bagelvault.errors import FormatSelectionError
+from bagelvault.formats import build_archive_plan
 
 
 def video(

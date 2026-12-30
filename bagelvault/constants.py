@@ -24,7 +24,7 @@ MASTER_CODEC_PREFERENCE: Final = ("av1", "vp9", "h264", "vp8")
 STANDARD_HEIGHTS: Final = (144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
 
 CODE_CREATOR: Final = "Anonymous"
-SOFTWARE_NAME: Final = "plainbagel-archiver"
+SOFTWARE_NAME: Final = "bagelvault"
 
 RIGHTS_STATEMENT: Final = (
     "All rights reserved. Copyright remains with Richard Coffin and The Plain Bagel. "
@@ -75,4 +75,4 @@ DEFAULT_UPLOAD_TIMEOUT: Final = 1800
 DEFAULT_VERIFY_TIMEOUT: Final = 600
 DEFAULT_VERIFY_POLL: Final = 20
 
-USER_AGENT_SUFFIX: Final = "plainbagel-archiver/1.0 (preservation)"
+USER_AGENT_SUFFIX: Final = "bagelvault/1.0 (preservation)"

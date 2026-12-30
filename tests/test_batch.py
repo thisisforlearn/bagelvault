@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from plainbagel_archiver.state import STATUS_DOWNLOADED, DiscoveredVideo, StateStore
+from bagelvault.state import STATUS_DOWNLOADED, DiscoveredVideo, StateStore
 
 
 def test_downloaded_survives_restart(tmp_path) -> None:

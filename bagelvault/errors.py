@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav Agarwal
 
+
 class ArchiverError(Exception):
     """Base class for expected archiver failures."""
 

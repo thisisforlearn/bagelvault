@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -31,7 +31,7 @@ from .errors import (
 )
 from .formats import build_archive_plan
 from .metadata import make_item_identifier
-from .net import is_online, keep_awake, progress, wait_for_internet
+from .net import check_hosts, is_online, keep_awake, progress, wait_for_internet
 from .state import (
     STATUS_DOWNLOADED,
     STATUS_FAILED,
@@ -133,8 +133,9 @@ class RunLock:
         if self.handle is not None:
             self.handle.close()
             self.handle = None
-            with contextlib.suppress(OSError):
-                self.path.unlink()
+        # Deliberately do NOT unlink: the OS lock (released on close) is the
+        # mutual exclusion. Unlinking after close opens a race where two
+        # processes can hold "the" lock on different inodes/files.
 
 
 def _fetch_or_cached_info(
@@ -170,6 +171,8 @@ class ArchiverRunner:
 
     def run(self, options: RunOptions | None = None) -> RunReport:
         options = options or RunOptions()
+        if options.limit is not None and options.limit < 1:
+            raise ArchiverError("batch/limit must be at least 1")
         if not self.config.permission_acknowledged:
             raise ArchiverError(
                 "The creator's written permission has not been acknowledged in the config"
@@ -177,6 +180,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        keep_awake()
         report = RunReport()
         started = time.monotonic()
         deadline = started + self.config.session_minutes * 60
@@ -187,6 +191,10 @@ class ArchiverRunner:
             stale = store.reset_stale()
             if stale:
                 self.logger.warning("Reset %d stale in-progress records", stale)
+            if options.discover and not self._wait_online(report, deadline):
+                self._save_discovery_report(store, report)
+                report.elapsed_seconds = time.monotonic() - started
+                return report
             if options.discover:
                 try:
                     self._discover(store, report)
@@ -197,6 +205,10 @@ class ArchiverRunner:
                         "Channel discovery failed; continuing with existing state: %s",
                         exc,
                     )
+            if not self._wait_online(report, deadline):
+                self._save_discovery_report(store, report)
+                report.elapsed_seconds = time.monotonic() - started
+                return report
             if not collection_exists(self.config.collection):
                 raise ArchiverError(
                     f"archive.org collection {self.config.collection!r} does not exist "
@@ -212,9 +224,9 @@ class ArchiverRunner:
                 "Starting session: %d candidate video(s), %.0f minute budget, %s free",
                 len(records),
                 self.config.session_minutes,
-                human_bytes(disk_free_gib(self.config.work_dir) * 1024**3),
+                human_bytes(disk_free_gib(self.config.downloads_dir) * 1024**3),
             )
-            for record in records:
+            for number, record in enumerate(records, 1):
                 if self._pause_requested():
                     report.paused = True
                     self.logger.warning("Pause marker found; stopping after current item")
@@ -223,7 +235,14 @@ class ArchiverRunner:
                     report.session_exhausted = True
                     self.logger.warning("Session time budget exhausted")
                     break
-                free_gib = disk_free_gib(self.config.work_dir)
+                if not self._wait_online(report, deadline):
+                    break
+                if self._remote_complete_resilient(
+                    client, record, options.reconcile, store, report, deadline
+                ):
+                    progress("Batch (run)", number, len(records), self.logger)
+                    continue
+                free_gib = disk_free_gib(self.config.downloads_dir)
                 if free_gib < self.config.min_free_gb:
                     report.disk_low = True
                     self.logger.error(
@@ -232,24 +251,17 @@ class ArchiverRunner:
                         record.video_id,
                     )
                     break
-                if self._remote_already_complete(
-                    client,
-                    record.video_id,
-                    record.status,
-                    options.reconcile,
-                    store,
-                    report,
-                ):
-                    continue
                 report.processed += 1
-                self._process_record(
+                self._resilient(
                     store,
                     client,
                     record.video_id,
                     report,
                     options.reuse_cached_info,
                     options.force,
+                    deadline,
                 )
+                progress("Batch (run)", number, len(records), self.logger)
             self._save_discovery_report(store, report)
             counts = store.counts()
             store.checkpoint()
@@ -274,15 +286,21 @@ class ArchiverRunner:
     def download(self, options: RunOptions | None = None) -> RunReport:
         """Download and build many videos without uploading anything."""
         options = options or RunOptions()
+        if options.limit is not None and options.limit < 1:
+            raise ArchiverError("batch/limit must be at least 1")
         if not self.config.permission_acknowledged:
             raise ArchiverError(
                 "The creator's written permission has not been acknowledged in the config"
             )
+        keep_awake()
         report = RunReport()
         started = time.monotonic()
         deadline = started + self.config.session_minutes * 60
         with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
             store.reset_stale()
+            if options.discover and not self._wait_online(report, deadline):
+                report.elapsed_seconds = time.monotonic() - started
+                return report
             if options.discover:
                 try:
                     self._discover(store, report)
@@ -307,20 +325,24 @@ class ArchiverRunner:
                 if time.monotonic() >= deadline:
                     report.session_exhausted = True
                     break
-                if disk_free_gib(self.config.work_dir) < self.config.min_free_gb:
+                if not self._wait_online(report, deadline):
+                    break
+                if disk_free_gib(self.config.downloads_dir) < self.config.min_free_gb:
                     report.disk_low = True
                     self.logger.error("Disk is low; run `upload` to free space, then continue")
                     break
                 self.logger.info("Download %d/%d", number, len(records))
                 report.processed += 1
-                self._resilient(store, None, record.video_id, report)
-                progress("All downloads", number, len(records))
+                self._resilient(store, None, record.video_id, report, deadline=deadline)
+                progress("All downloads", number, len(records), self.logger)
         report.elapsed_seconds = time.monotonic() - started
         return report
 
     def upload(self, options: RunOptions | None = None) -> RunReport:
         """Upload everything previously fetched by `download`."""
         options = options or RunOptions()
+        if options.limit is not None and options.limit < 1:
+            raise ArchiverError("batch/limit must be at least 1")
         if not self.config.permission_acknowledged:
             raise ArchiverError(
                 "The creator's written permission has not been acknowledged in the config"
@@ -328,21 +350,35 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        keep_awake()
         report = RunReport()
         started = time.monotonic()
+        deadline = started + self.config.session_minutes * 60
         with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
             store.reset_stale()
             wanted = set(options.only_ids)
+
+            def _uploadable(record) -> bool:
+                if record.status in (STATUS_DOWNLOADED, STATUS_PREPARED):
+                    return True
+                if record.status == STATUS_INTERRUPTED:
+                    # Only interruptions that left a complete bundle behind.
+                    bundle = self.config.downloads_dir / record.video_id / "bundle"
+                    return (bundle / "source.info.json").is_file()
+                return False
+
             records = [
                 record
                 for record in store.list_all()
-                if record.status == STATUS_DOWNLOADED
-                and (not wanted or record.video_id in wanted)
+                if _uploadable(record) and (not wanted or record.video_id in wanted)
             ]
             if options.limit is not None:
                 records = records[: options.limit]
             if not records:
                 self.logger.warning("Nothing is waiting for upload; run `download` first")
+                return report
+            if not self._wait_online(report, deadline):
+                report.elapsed_seconds = time.monotonic() - started
                 return report
             if not collection_exists(self.config.collection):
                 raise ArchiverError(f"Collection {self.config.collection!r} does not exist")
@@ -350,16 +386,36 @@ class ArchiverRunner:
                 if self._pause_requested():
                     report.paused = True
                     break
+                if not self._wait_online(report, deadline):
+                    break
                 self.logger.info("Upload %d/%d", number, len(records))
                 report.processed += 1
-                self._resilient(store, client, record.video_id, report, True, options.force)
-                progress("All uploads", number, len(records))
+                self._resilient(
+                    store, client, record.video_id, report, True, options.force, deadline
+                )
+                progress("All uploads", number, len(records), self.logger)
                 current = store.get(record.video_id)
                 if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
-                    # keep it queued so the next `upload` retries it
-                    store.set_status(record.video_id, STATUS_DOWNLOADED, error=current.last_error)
+                    # Requeue only retryable failures with attempts left;
+                    # collisions/permanent failures stay FAILED.
+                    error_text = (current.last_error or "").lower()
+                    if (
+                        current.attempts < self.config.max_attempts
+                        and "collision" not in error_text
+                    ):
+                        self._safe_set_status(
+                            store, record.video_id, STATUS_DOWNLOADED, current.last_error
+                        )
         report.elapsed_seconds = time.monotonic() - started
         return report
+
+    def _outage_now(self, task_host: str = "www.youtube.com") -> bool:
+        """True if the health quorum is down OR the phase-relevant task host
+        (YouTube for downloads, archive.org for uploads) is unreachable."""
+        if not is_online():
+            return True
+        task = check_hosts(((task_host, 443),))
+        return not any(task.values())
 
     def _resilient(
         self,
@@ -369,17 +425,101 @@ class ArchiverRunner:
         report: RunReport,
         reuse: bool = False,
         force: bool = False,
+        deadline: float | None = None,
     ) -> None:
-        """Process one video; a failure caused by an outage is retried, not counted."""
+        """Process one video; a failure caused by an outage is retried, not counted.
+
+        Retries are bounded (plus PAUSE/deadline checks every iteration) so a
+        permanently failing video on a flapping connection can never stall
+        the batch forever. Later retries reuse cached metadata/aux files.
+        """
+        outage_retries = 0
+        max_outage_retries = max(6, self.config.max_attempts * 2)
         while True:
-            failed, errors = report.failed, len(report.errors)
-            self._process_record(store, client, video_id, report, reuse, force)
-            if report.failed == failed or is_online():
+            if self._pause_requested():
+                report.paused = True
                 return
-            wait_for_internet(self.logger)
+            if deadline is not None and time.monotonic() >= deadline:
+                report.session_exhausted = True
+                return
+            failed, errors = report.failed, len(report.errors)
+            self._process_record(store, client, video_id, report, reuse, force, deadline)
+            if report.failed == failed:
+                return
+            if not self._outage_now("archive.org" if client is not None else "www.youtube.com"):
+                return
+            if outage_retries >= max_outage_retries:
+                self.logger.error(
+                    "Video %s still failing after %d outage retries; giving up on it "
+                    "for this run (attempt counted)",
+                    video_id,
+                    outage_retries,
+                )
+                return
+            outage_retries += 1
+            self.logger.warning(
+                "Video %s failed during an internet outage; waiting to retry it "
+                "(attempt not counted, resumable download resumes, retry %d/%d)",
+                video_id,
+                outage_retries,
+                max_outage_retries,
+            )
+            try:
+                resumed = wait_for_internet(
+                    self.logger, should_stop=self._pause_requested, deadline=deadline
+                )
+            except KeyboardInterrupt:
+                report.failed = failed
+                del report.errors[errors:]
+                self._safe_set_status(store, video_id, STATUS_INTERRUPTED, "Interrupted by user")
+                store.refund_attempt(video_id)
+                raise
             report.failed = failed
             del report.errors[errors:]
             store.refund_attempt(video_id)
+            # Reuse cached info only when it actually exists (a first-attempt
+            # metadata outage leaves no cache and must retry with a live fetch).
+            cache = self.config.downloads_dir / video_id / "bundle" / "source.info.json"
+            reuse = reuse or cache.exists()
+            if not resumed:
+                if deadline is not None and time.monotonic() >= deadline:
+                    report.session_exhausted = True
+                else:
+                    report.paused = True
+                return
+
+    def _wait_online(self, report: RunReport, deadline: float | None = None) -> bool:
+        """Wait out an outage before starting a video; False means stop."""
+        if self._pause_requested():
+            report.paused = True
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            report.session_exhausted = True
+            return False
+        if is_online():
+            # Re-check after the probe: PAUSE/deadline may have arrived during it.
+            if self._pause_requested():
+                report.paused = True
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                report.session_exhausted = True
+                return False
+            return True
+        if not wait_for_internet(self.logger, should_stop=self._pause_requested, deadline=deadline):
+            if deadline is not None and time.monotonic() >= deadline:
+                report.session_exhausted = True
+            else:
+                report.paused = True
+            return False
+        return True
+
+    def _safe_set_status(
+        self, store: StateStore, video_id: str, status: str, error=None, item_id: str | None = None
+    ) -> None:
+        try:
+            store.set_status(video_id, status, error=error, item_id=item_id)
+        except Exception:
+            self.logger.exception("Could not update state for %s to %s", video_id, status)
 
     def compare_all(self, refresh: bool = True) -> list[dict]:
         with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
@@ -392,46 +532,66 @@ class ArchiverRunner:
 
     def auto(self, batch: int = 5, interval_minutes: int = 360) -> None:
         """Run forever: compare, download a batch, upload it, repeat."""
+        if batch < 1:
+            raise ArchiverError("auto --batch must be at least 1")
+        if interval_minutes < 1:
+            raise ArchiverError("auto --interval must be at least 1 minute")
         load_credentials(required=True)
         keep_awake()
         last_reset = last_compare = float("-inf")
         while not self._pause_requested():
             idle = True
             try:
-                wait_for_internet(self.logger)
+                if not wait_for_internet(self.logger, should_stop=self._pause_requested):
+                    break
                 now = time.monotonic()
                 if now - last_reset > 86400:
                     with StateStore(self.config.database_path) as store:
                         store.reset_failed()
                     last_reset = now
+                if self._pause_requested():
+                    break
                 refresh = now - last_compare > interval_minutes * 60
                 if refresh:
                     self.compare_all()
                     last_compare = now
+                if self._pause_requested():
+                    break
                 self.upload()
+                if self._pause_requested():
+                    break
                 report = self.download(RunOptions(discover=False, limit=batch))
+                if self._pause_requested():
+                    break
                 uploaded = self.upload()
                 idle = not (report.downloaded or uploaded.completed)
             except KeyboardInterrupt:
                 raise
             except Exception:
                 self.logger.exception("Cycle failed; retrying in 5 minutes")
-                time.sleep(300)
+                if not self._sleep_or_pause(300):
+                    break
                 continue
             if idle:
                 self.logger.info("Nothing to do; sleeping")
-                for _ in range(interval_minutes):
-                    if self._pause_requested():
-                        break
-                    time.sleep(60)
+                if not self._sleep_or_pause(interval_minutes * 60):
+                    break
         self.logger.warning("Pause marker found; stopping (use `resume` to clear it)")
+
+    def _sleep_or_pause(self, seconds: float) -> bool:
+        """Sleep in 1s ticks; False when PAUSE is requested."""
+        for _ in range(int(seconds)):
+            if self._pause_requested():
+                return False
+            time.sleep(1)
+        return not self._pause_requested()
 
     def verify_all(self, only_ids: tuple[str, ...] = ()) -> VerifyReport:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
         report = VerifyReport()
-        with StateStore(self.config.database_path) as store:
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
             records = store.complete_records()
             if only_ids:
                 wanted = set(only_ids)
@@ -459,7 +619,7 @@ class ArchiverRunner:
         return report
 
     def discover_only(self) -> ChannelSnapshot:
-        with StateStore(self.config.database_path) as store:
+        with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
             report = RunReport()
             snapshot = self._discover(store, report)
         return snapshot
@@ -525,6 +685,40 @@ class ArchiverRunner:
             json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         )
 
+    def _remote_complete_resilient(
+        self, client, record, reconcile, store, report, deadline
+    ) -> bool:
+        """Remote-complete check that survives a mid-batch internet drop:
+        waits and retries on outage instead of aborting the whole batch."""
+        for _ in range(3):
+            try:
+                return self._remote_already_complete(
+                    client, record.video_id, record.status, reconcile, store, report
+                )
+            except Exception as exc:
+                if not self._outage_now("archive.org"):
+                    message = f"remote check failed: {exc}"
+                    store.start_attempt(record.video_id)
+                    self._safe_set_status(store, record.video_id, STATUS_FAILED, message)
+                    report.failed += 1
+                    report.errors.append(f"{record.video_id}: {message}")
+                    self.logger.error("Video %s failed: %s", record.video_id, message)
+                    return True
+                self.logger.warning(
+                    "Remote check for %s failed during an outage; waiting: %s",
+                    record.video_id,
+                    exc,
+                )
+                if not wait_for_internet(
+                    self.logger, should_stop=self._pause_requested, deadline=deadline
+                ):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        report.session_exhausted = True
+                    else:
+                        report.paused = True
+                    return True
+        return False
+
     def _remote_already_complete(
         self,
         client: ArchiveOrgClient,
@@ -543,6 +737,7 @@ class ArchiverRunner:
                 f"archive.org identifier collision at {identifier}: "
                 f"remote youtube_id={remote.youtube_id!r}"
             )
+            store.start_attempt(video_id)  # count the attempt so it is not retried forever
             store.set_status(video_id, STATUS_FAILED, error=message, item_id=identifier)
             report.failed += 1
             report.errors.append(f"{video_id}: {message}")
@@ -564,6 +759,7 @@ class ArchiverRunner:
         report: RunReport,
         reuse_cached_info: bool = False,
         force: bool = False,
+        deadline: float | None = None,
     ) -> None:
         store.start_attempt(video_id)
         identifier = make_item_identifier(self.config, video_id)
@@ -605,6 +801,19 @@ class ArchiverRunner:
                 store.set_status(video_id, STATUS_DOWNLOADED, item_id=identifier)
                 report.downloaded += 1
                 return
+            if self._pause_requested() or (deadline is not None and time.monotonic() >= deadline):
+                # Bundle is built and kept locally; upload next run without
+                # re-downloading. PAUSE/deadline are honoured at this phase
+                # gate (mid-download interrupt remains "after current step").
+                store.set_status(video_id, STATUS_DOWNLOADED, item_id=identifier)
+                if self._pause_requested():
+                    report.paused = True
+                else:
+                    report.session_exhausted = True
+                self.logger.warning(
+                    "Stopping before upload of %s; bundle kept for later upload", video_id
+                )
+                return
             store.set_status(video_id, STATUS_PREPARED, item_id=identifier)
             store.set_status(video_id, STATUS_UPLOADING, item_id=identifier)
             result = client.archive_bundle(bundle, metadata, force=force)
@@ -619,37 +828,44 @@ class ArchiverRunner:
             )
             self._cleanup(video_id)
         except VideoLiveError:
-            store.set_status(video_id, STATUS_LIVE, error="Video is currently live")
+            self._safe_set_status(store, video_id, STATUS_LIVE, "Video is currently live")
             report.live += 1
             self.logger.warning("Deferring live video %s", video_id)
         except VideoUpcomingError:
-            store.set_status(video_id, STATUS_UPCOMING, error="Video is upcoming")
+            self._safe_set_status(store, video_id, STATUS_UPCOMING, "Video is upcoming")
             report.upcoming += 1
             self.logger.warning("Deferring upcoming video %s", video_id)
         except VideoUnavailableError as exc:
-            store.set_status(video_id, STATUS_UNAVAILABLE, error=str(exc))
+            self._safe_set_status(store, video_id, STATUS_UNAVAILABLE, str(exc))
             report.unavailable += 1
             self.logger.warning("Video unavailable: %s: %s", video_id, exc)
         except ItemCollisionError as exc:
-            store.set_status(video_id, STATUS_FAILED, error=str(exc), item_id=item_id)
+            self._safe_set_status(store, video_id, STATUS_FAILED, str(exc), item_id)
             report.failed += 1
             report.errors.append(f"{video_id}: {exc}")
             self.logger.error("Identifier collision for %s: %s", video_id, exc)
         except KeyboardInterrupt:
-            store.set_status(
-                video_id,
-                STATUS_INTERRUPTED,
-                error="Interrupted by user",
-                item_id=item_id,
-            )
+            store.refund_attempt(video_id)  # an interruption is not a failure
+            try:
+                store.set_status(
+                    video_id,
+                    STATUS_INTERRUPTED,
+                    error="Interrupted by user",
+                    item_id=item_id,
+                )
+            except Exception:
+                self.logger.exception("Could not mark %s interrupted", video_id)
             raise
         except Exception as exc:
-            store.set_status(
-                video_id,
-                STATUS_FAILED,
-                error=str(exc),
-                item_id=item_id,
-            )
+            try:
+                store.set_status(
+                    video_id,
+                    STATUS_FAILED,
+                    error=str(exc),
+                    item_id=item_id,
+                )
+            except Exception:
+                self.logger.exception("Could not mark %s failed", video_id)
             report.failed += 1
             report.errors.append(f"{video_id}: {exc}")
             if isinstance(exc, ArchiverError):
@@ -675,6 +891,8 @@ class ArchiverRunner:
 def _duration_int(info: dict[str, Any]) -> int | None:
     value = info.get("duration")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
         return None
     result = round(value)
     return result if result >= 0 else None

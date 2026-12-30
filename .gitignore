@@ -4,7 +4,17 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 work/
+videos/
+downloads/
 logs/
+*cookie*.txt
+*cookies*.txt
+*.part
+*.ytdl
+*.mp4
+*.mkv
+*.webm
+*.m4a
 *.log
 .env
 config.local.toml
@@ -12,7 +22,7 @@ cookies.txt
 dist/
 build/
 *.egg-info/
-plainbagel-archiver.zip
+bagelvault.zip
 
 # --- archive defaults ---
 .env.*

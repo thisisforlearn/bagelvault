@@ -1,8 +1,23 @@
-# The Plain Bagel Preservation Archiver
+# bagelvault
 
 Resumable, Kaggle-friendly preservation pipeline for public YouTube videos from
 [The Plain Bagel](https://www.youtube.com/@ThePlainBagel), using `yt-dlp`, FFmpeg,
 and the Internet Archive.
+
+**Author:** Vaibhav (legal name: Vaibhav Agarwal) — Copyright © 2026 Vaibhav.
+Licensed under the GNU General Public License v3: <https://www.gnu.org/licenses/gpl-3.0.en.html>
+
+## Official places this code is available
+
+1. GitHub: <https://github.com/thisisforlearn/bagelvault> (**most up-to-date**)
+2. GitLab: <https://gitlab.com/neko-meow/bagelvault>
+3. By email request (priority order):
+   - a. nekomeowpurr@proton.me
+   - b. nekosite@proton.me (backup)
+
+Code can be committed to this project through GitHub.com or by email patch to
+the addresses above (priority: nekomeowpurr@proton.me, then
+nekosite@proton.me). Suggestions for the project are welcome by email too.
 
 The archive is **non-commercial**, created with the creator's written permission.
 The discovery snapshot (`work/state/discovery.json`) also preserves the channel
@@ -58,17 +73,31 @@ Opus for WebM).
 
 ## Requirements
 
-- Linux with Python 3.10 or newer
+- Python 3.10 or newer (Windows or Linux)
 - `ffmpeg` and `ffprobe` on `PATH`
 - Internet Archive account and S3 keys from
-  <https://archive.org/account/s3.php>
+  <https://archive.org/account/s3.php> (only needed for uploading; plain
+  downloads work without keys)
 - Disk space; a single 4K item can require several GB temporarily. Default reserve
-  is 12 GiB.
+  is 12 GiB (`min_free_gb`).
 
-The local tested environment is `~/ml_env`:
+Downloads always go to the project's own `videos/` folder
+(`<project>/videos/<video-id>/`, configurable via `videos_dir` in
+`config.toml` or `--videos-dir`) — never to a system temp/C: folder. State and
+logs stay in `work/`.
+
+Windows (all inside the project folder, creates `.venv` there):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+Set-ExecutionPolicy -Scope Process Bypass
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Linux:
 
 ```bash
-source ~/ml_env/bin/activate
 pip install -r requirements.txt
 pip install -e .
 ```
@@ -89,42 +118,45 @@ export YT_COOKIES_FILE="/path/to/cookies.txt"
 ## Commands
 
 Run all commands through the active Python environment. The default config is
-`config.toml`; `--config` and `--work-dir` are global options.
+`config.toml`. `--config`, `--work-dir`, `--videos-dir` and `--verbose` are
+global options and must come **before** the subcommand, e.g.
+`python -m bagelvault --videos-dir D:\videos run --batch 10`.
 
 ```bash
 # Check installed tools, config, archive.org access, and disk space.
-python -m plainbagel_archiver doctor
+python -m bagelvault doctor
 
 # Discover videos, Shorts, and past livestream VODs.
-python -m plainbagel_archiver discover
+python -m bagelvault discover
 
-# Archive up to 10 pending videos in this session.
-python -m plainbagel_archiver run --limit 10
+# Archive a batch of 10 pending videos (download + upload), then stop cleanly.
+# --batch and --limit are aliases; with neither flag, run defaults to 10.
+python -m bagelvault run --batch 10
 
 # Test one specific video first. This performs real downloads and uploads.
-python -m plainbagel_archiver run --limit 1 --only-id OjyPy_4eVdw
+python -m bagelvault run --batch 1 --only-id OjyPy_4eVdw
 
 # Pause after the current video finishes; resume by clearing the marker.
-python -m plainbagel_archiver pause
-python -m plainbagel_archiver resume
+python -m bagelvault pause
+python -m bagelvault resume
 
 # Show local state and completed item links.
-python -m plainbagel_archiver status
+python -m bagelvault status
 
 # Retry failed/interrupted items.
-python -m plainbagel_archiver reset-failed
+python -m bagelvault reset-failed
 
 # Verify published items against their remote manifest and checksums.
-python -m plainbagel_archiver verify
+python -m bagelvault verify
 
 # Check archive.org even for records still marked pending locally.
-python -m plainbagel_archiver run --reconcile --limit 10
+python -m bagelvault run --reconcile --limit 10
 
 # Generate the collection request text after 50+ items are complete.
-python -m plainbagel_archiver collection-request
+python -m bagelvault collection-request
 
 # After the dedicated collection exists, add complete items to it.
-python -m plainbagel_archiver migrate-collection --collection theplainbagel-archive
+python -m bagelvault migrate-collection --collection theplainbagel-archive
 ```
 
 `run` protects against two concurrent processes with a lock file. On startup it
@@ -142,18 +174,45 @@ downloaded. The tool does not bypass DRM, paywalls, or private access.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
+Set-ExecutionPolicy -Scope Process Bypass
 .\.venv\Scripts\Activate.ps1
-python -m plainbagel_archiver download --limit 10
+python -m bagelvault download --batch 10
 $env:IA_ACCESS_KEY="your-access-key"
 $env:IA_SECRET_KEY="your-secret-key"
-python -m plainbagel_archiver upload
+python -m bagelvault upload
+# Or download + upload together in batches of 10:
+python -m bagelvault run --batch 10
 ```
 
 ## Batch mode
 
 `download` fetches and builds bundles without uploading (no archive.org keys
-needed). `upload` sends everything waiting. Both accept `--limit` and `--only-id`.
-Downloads stop when free disk drops below `min_free_gb`; upload, then continue.
+needed). `upload` sends everything waiting. `run` does download + upload
+together. All three accept `--batch N` (alias `--limit N`; pass only one) and
+`--only-id`; with no flag, `run` and `download` default to a batch of 10 and
+stop cleanly afterwards (`upload` defaults to everything waiting).
+Downloads stop when free disk (on the `videos/` drive) drops below
+`min_free_gb`; upload, then continue. Local files are deleted after a
+successful upload when `cleanup_after_upload = true` (the default).
+
+## Long runs: internet outages and progress
+
+Built for runs that last hours:
+
+- **Health check:** Google, Cloudflare and Quad9 are probed in parallel over
+  TCP/443; the machine counts as online when at least 2 of 3 answer (one dead
+  server never stalls or falsely triggers an outage). `doctor` shows the
+  per-server result.
+- **Outage handling:** if the internet drops mid-video, the current video is
+  **retried automatically** once connectivity returns — the attempt is not
+  counted against `max_attempts`, and the resumable yt-dlp download (`.part`)
+  continues instead of restarting from zero. While offline the tool waits
+  forever with exponential backoff (10s doubling to a 5-minute cap), checking
+  the `pause` marker, so a long unattended run survives overnight outages.
+- **Progress bars:** a live bar on the terminal shows per-file download %,
+  the overall batch (`x/10`), and an offline countdown. When output is
+  redirected to a log file (e.g. `background.ps1`), the bar is replaced by a
+  plain progress log line at most once a minute — plus a line per video.
 
 ## Unattended mode
 
@@ -165,13 +224,16 @@ Downloads stop when free disk drops below `min_free_gb`; upload, then continue.
 
 ## Configuration
 
-See `config.toml`. Defaults:
+See `config.toml`. Example values as shipped (required keys: `channel_url`,
+`channel_id`, `channel_name`, `creator_name`, `creator_email`,
+`archiver_email`, `work_dir`):
 
 ```toml
 collection = "opensource_movies"
 identifier_prefix = "theplainbagel"
 work_dir = "./work"
-permission_acknowledged = true
+# videos_dir omitted: defaults to ./videos (sibling of work_dir)
+permission_acknowledged = false  # set true LOCALLY (uncommitted) to enable runs
 cleanup_after_upload = true
 session_minutes = 600
 min_free_gb = 12.0
@@ -185,7 +247,7 @@ automatically; use `migrate-collection` after creating a dedicated collection.
 ## Kaggle
 
 Use Kaggle Secrets for `IA_ACCESS_KEY` and `IA_SECRET_KEY`; never hard-code them.
-The example notebook is `kaggle/plainbagel_archive.ipynb`. Keep the `work`
+The example notebook is `kaggle/bagelvault.ipynb`. Keep the `work`
 directory on persistent Kaggle storage if you need local resume state, and save
 the notebook output or attach it as a dataset before the session ends. Even
 without local state, archive.org checksum skipping and `--reconcile` can recover
@@ -207,8 +269,11 @@ new uploads.
 ## Tests
 
 ```bash
+pip install -e .[dev]
 pytest
 ruff check .
+ruff format --check .
+ty check bagelvault   # optional type check
 ```
 
 The test suite covers format selection and fallbacks, vertical Shorts, metadata

@@ -8,8 +8,8 @@ import json
 
 from test_formats import base_formats
 
-from plainbagel_archiver.formats import build_archive_plan
-from plainbagel_archiver.metadata import (
+from bagelvault.formats import build_archive_plan
+from bagelvault.metadata import (
     build_item_metadata,
     build_rights_text,
     make_item_identifier,

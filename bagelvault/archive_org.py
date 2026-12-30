@@ -18,6 +18,7 @@ import requests
 from .artifacts import ArchiveBundle
 from .config import AppConfig, ArchiveCredentials
 from .errors import ItemCollisionError, UploadError, UploadVerificationError
+from .logging_utils import redact
 from .utils import human_bytes, utc_iso
 
 SCRIPT_URL = "https://archive.org/download/{identifier}/{name}"
@@ -62,7 +63,7 @@ class ArchiveOrgClient:
             raise UploadError("internetarchive is not installed; install requirements.txt") from exc
         self._get_item = get_item
         self.http = requests.Session()
-        self.http.headers.update({"User-Agent": "plainbagel-archiver/1.0"})
+        self.http.headers.update({"User-Agent": "bagelvault/1.0"})
         self._ia_config: dict[str, Any] = {
             "s3": {
                 "access": credentials.access_key,
@@ -70,6 +71,9 @@ class ArchiveOrgClient:
             },
             "general": {"secure": True},
         }
+
+    def _redact(self, value: object) -> str:
+        return redact(str(value), [self.credentials.access_key, self.credentials.secret_key])
 
     def item_url(self, identifier: str) -> str:
         return f"https://archive.org/details/{identifier}"
@@ -127,7 +131,6 @@ class ArchiveOrgClient:
                     ),
                 )
             self.logger.info("Resuming incomplete archive item %s", bundle.identifier)
-            self._modify_metadata(item, {**metadata, "archive_status": "uploading"})
         else:
             self.logger.info("Creating archive item %s", bundle.identifier)
 
@@ -137,32 +140,77 @@ class ArchiveOrgClient:
         if item.exists:
             self._modify_metadata(item, upload_metadata)
 
-        files = [str(artifact.path) for artifact in bundle.artifacts]
-        self.logger.info(
-            "Uploading %d files (%s) for %s",
-            len(files),
-            human_bytes(bundle.total_size),
-            bundle.identifier,
-        )
-        uploaded = self._retry(
-            "upload files",
-            lambda: item.upload(
-                files,
-                metadata=upload_metadata,
-                access_key=self.credentials.access_key,
-                secret_key=self.credentials.secret_key,
-                checksum=True,
-                verify=True,
-                queue_derive=False,
-                verbose=bool(sys.stderr and sys.stderr.isatty()),  # upload progress bars
-                retries=self.config.upload_retries,
-                retries_sleep=self.config.upload_retries_sleep,
-                request_kwargs={"timeout": self.config.upload_timeout_seconds},
-            ),
-        )
-        uploaded_files = sum(
-            1 for response in uploaded if getattr(response, "status_code", 200) in (200, 201)
-        )
+        # Per-file resume: skip files already remote with the right size, and
+        # never wrap the whole multi-GB upload in a blind retry (a failure at
+        # 95% would restart from file #1). The library's own per-file retries
+        # (upload_retries) handle transient per-file failures.
+        remote_map: dict[str, Any] = {}
+        if item.exists:
+            try:
+                remote_map = self._remote_file_map(item)
+            except UploadVerificationError:
+                remote_map = {}
+
+        def _already_remote(artifact) -> bool:
+            # Skip only on content equality (md5), never size alone: a rebuilt
+            # manifest/checksum file differs from the remote copy at the same
+            # size, and size-only skipping would wedge resume forever against
+            # the md5 verification below. --force bypasses the skip entirely.
+            if force:
+                return False
+            remote_file = remote_map.get(artifact.remote_name)
+            if remote_file is None or _file_size(remote_file) != artifact.size:
+                return False
+            remote_md5 = getattr(remote_file, "md5", None)
+            if remote_md5:
+                return str(remote_md5).lower() == _md5_file(artifact.path)
+            return True  # remote listing without md5: legacy size-only fallback
+
+        pending = [artifact for artifact in bundle.artifacts if not _already_remote(artifact)]
+        if remote_map and len(pending) < len(bundle.artifacts):
+            self.logger.info(
+                "Resuming %s: %d/%d files already remote with matching sizes, uploading %d",
+                bundle.identifier,
+                len(bundle.artifacts) - len(pending),
+                len(bundle.artifacts),
+                len(pending),
+            )
+        files = [str(artifact.path) for artifact in pending]
+        uploaded_files = 0
+        if files:
+            self.logger.info(
+                "Uploading %d files (%s) for %s",
+                len(files),
+                human_bytes(sum(artifact.size for artifact in pending)),
+                bundle.identifier,
+            )
+            try:
+                uploaded = item.upload(
+                    files,
+                    metadata=upload_metadata,
+                    access_key=self.credentials.access_key,
+                    secret_key=self.credentials.secret_key,
+                    checksum=True,
+                    verify=True,
+                    queue_derive=False,
+                    verbose=bool(sys.stderr and sys.stderr.isatty()),  # upload progress bars
+                    retries=self.config.upload_retries,
+                    retries_sleep=self.config.upload_retries_sleep,
+                    request_kwargs={"timeout": self.config.upload_timeout_seconds},
+                )
+                responses = list(uploaded)
+            except Exception as exc:
+                raise UploadError(
+                    f"archive.org upload failed for {bundle.identifier}: {self._redact(exc)}"
+                ) from exc
+            uploaded_files = sum(
+                1 for response in responses if getattr(response, "status_code", 200) in (200, 201)
+            )
+            if uploaded_files != len(files):
+                raise UploadError(
+                    f"archive.org accepted only {uploaded_files}/{len(files)} files "
+                    f"for {bundle.identifier}; refusing to mark a partial upload complete"
+                )
 
         item = self._wait_for_owned_item(bundle.identifier, bundle.video_id)
         remote_files = self._wait_for_remote_files(item, bundle)
@@ -405,7 +453,7 @@ class ArchiveOrgClient:
                     request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT},
                 )
             except Exception as exc:
-                last_state = f"metadata read failed: {exc}"
+                last_state = f"metadata read failed: {self._redact(exc)}"
             else:
                 if item.exists:
                     youtube_id = _metadata_first((item.metadata or {}).get("youtube_id"))
@@ -445,7 +493,11 @@ class ArchiveOrgClient:
         if _metadata_first(metadata.get("archive_status")) != "complete":
             return False
         try:
-            self._wait_for_remote_files(item, bundle, timeout_seconds=30)
+            # IA indexing/metadata propagation routinely exceeds 30s; use the
+            # full configured verify window before declaring "needs repair".
+            self._wait_for_remote_files(
+                item, bundle, timeout_seconds=self.config.verify_timeout_seconds
+            )
             self._verify_remote_checksums(item, bundle)
         except UploadVerificationError:
             self.logger.warning(
@@ -503,7 +555,7 @@ class ArchiveOrgClient:
                     details.append(f"size_mismatch={mismatched[:5]}")
                 last_problem = "; ".join(details)
             except Exception as exc:
-                last_problem = f"remote file listing failed: {exc}"
+                last_problem = f"remote file listing failed: {self._redact(exc)}"
             if time.monotonic() >= deadline:
                 raise UploadVerificationError(
                     f"Timed out waiting for remote files for {identifier}: {last_problem}"
@@ -549,6 +601,16 @@ class ArchiveOrgClient:
             raise UploadVerificationError(
                 f"Item metadata checksum hash differs for {bundle.identifier}"
             )
+        # Payload check: IA lists a per-file md5 for every remote file.
+        # Comparing SHA256SUMS alone would bless a same-size corrupted payload.
+        remote_files = self._remote_file_map(item)
+        for artifact in bundle.artifacts:
+            remote_file = remote_files.get(artifact.remote_name)
+            remote_md5 = getattr(remote_file, "md5", None) if remote_file is not None else None
+            if remote_md5 and str(remote_md5).lower() != _md5_file(artifact.path):
+                raise UploadVerificationError(
+                    f"Remote md5 differs for {artifact.remote_name} in {bundle.identifier}"
+                )
         self.logger.info("Verified remote checksums for %s", bundle.identifier)
 
     def _download_remote_file(self, identifier: str, name: str, *, max_bytes: int) -> bytes:
@@ -588,7 +650,7 @@ class ArchiveOrgClient:
                     )
                     time.sleep(5 * attempt)
         raise UploadVerificationError(
-            f"Could not download remote {name} for {identifier}: {last_error}"
+            f"Could not download remote {name} for {identifier}: {self._redact(last_error)}"
         )
 
     def _modify_metadata(self, item: Any, metadata: dict[str, Any]) -> None:
@@ -614,7 +676,8 @@ class ArchiveOrgClient:
                 last_error = exc
                 if _is_auth_error(exc):
                     raise UploadError(
-                        f"archive.org authentication failed while trying to {label}: {exc}"
+                        f"archive.org authentication failed while trying to {label}: "
+                        f"{self._redact(exc)}"
                     ) from exc
                 if attempt >= 3:
                     break
@@ -623,11 +686,13 @@ class ArchiveOrgClient:
                     "archive.org %s failed (attempt %d/3): %s; retrying in %ds",
                     label,
                     attempt,
-                    exc,
+                    self._redact(exc),
                     sleep_seconds,
                 )
                 time.sleep(sleep_seconds)
-        raise UploadError(f"archive.org failed to {label}: {last_error}") from last_error
+        raise UploadError(
+            f"archive.org failed to {label}: {self._redact(last_error)}"
+        ) from last_error
 
     def _validate_bundle(self, bundle: ArchiveBundle) -> None:
         if not bundle.identifier.startswith(f"{self.config.identifier_prefix}-"):
@@ -654,9 +719,17 @@ class ArchiveOrgClient:
             files = list(item.get_files())
         except Exception as exc:
             raise UploadVerificationError(
-                f"Could not list remote files for {item.identifier}: {exc}"
+                f"Could not list remote files for {item.identifier}: {self._redact(exc)}"
             ) from exc
         return {str(file.name): file for file in files}
+
+
+def _md5_file(path) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def collection_exists(
@@ -687,7 +760,7 @@ def collection_exists(
             if attempt < 3:
                 time.sleep(5 * attempt)
     raise UploadError(
-        f"Could not check archive.org collection {identifier!r}: {last_error}"
+        redact(f"Could not check archive.org collection {identifier!r}: {last_error}", [])
     ) from last_error
 
 

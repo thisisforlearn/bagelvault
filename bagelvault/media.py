@@ -49,10 +49,20 @@ def tool_versions() -> dict[str, str]:
     ffmpeg = require_binary("ffmpeg")
     ffprobe = require_binary("ffprobe")
     ffmpeg_result = subprocess.run(
-        [ffmpeg, "-version"], capture_output=True, text=True, check=False, creationflags=NO_WINDOW
+        [ffmpeg, "-version"],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=NO_WINDOW,
+        timeout=30,
     )
     ffprobe_result = subprocess.run(
-        [ffprobe, "-version"], capture_output=True, text=True, check=False, creationflags=NO_WINDOW
+        [ffprobe, "-version"],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=NO_WINDOW,
+        timeout=30,
     )
     if ffmpeg_result.returncode != 0 or ffprobe_result.returncode != 0:
         raise DependencyError("ffmpeg or ffprobe could not be executed")
@@ -64,24 +74,41 @@ def tool_versions() -> dict[str, str]:
     }
 
 
+def _safe_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(float(value))
+        except ValueError:
+            return 0
+    return 0
+
+
 def probe_media(path: Path, *, require_video: bool = True) -> MediaInfo:
     ffprobe = require_binary("ffprobe")
-    result = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False, creationflags=NO_WINDOW,
-        timeout=300,
-    )
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=NO_WINDOW,
+            timeout=300,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise MediaError(f"ffprobe failed for {path.name}: {exc}") from exc
     if result.returncode != 0:
         raise MediaError(f"ffprobe failed for {path.name}: {result.stderr.strip()[-1000:]}")
     try:
@@ -111,8 +138,8 @@ def probe_media(path: Path, *, require_video: bool = True) -> MediaInfo:
             duration = None
     return MediaInfo(
         video_codec=str(video_stream.get("codec_name") or ""),
-        width=int(video_stream.get("width") or 0),
-        height=int(video_stream.get("height") or 0),
+        width=_safe_int(video_stream.get("width")),
+        height=_safe_int(video_stream.get("height")),
         duration=duration,
         audio_codec=str(audio_stream.get("codec_name") or "") if audio_stream else None,
         has_audio=audio_stream is not None,
@@ -143,7 +170,12 @@ def validate_media(
         )
     if require_audio and not info.has_audio:
         raise MediaError(f"{path.name} has no audio stream")
-    if expected_duration and info.duration:
+    if expected_duration:
+        # Fail closed: a missing duration usually means a truncated file.
+        if info.duration is None:
+            raise MediaError(
+                f"{path.name} reports no duration; expected {human_duration(expected_duration)}"
+            )
         tolerance = max(5.0, expected_duration * 0.02)
         if abs(info.duration - expected_duration) > tolerance:
             raise MediaError(
@@ -219,7 +251,7 @@ def mux_rendition(
     temp_path.unlink(missing_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path)]
+    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path)]
     audio_input_index: int | None = None
     if audio_path is not None:
         audio_input_index = 1
@@ -259,13 +291,21 @@ def mux_rendition(
         ]
     )
     logger.info("Muxing %s", output_path.name)
-    result = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        check=False, creationflags=NO_WINDOW,
-        timeout=7200,
-    )
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=NO_WINDOW,
+            timeout=7200,
+        )
+    except subprocess.TimeoutExpired as exc:
+        temp_path.unlink(missing_ok=True)
+        raise MediaError(f"ffmpeg timed out while creating {output_path.name}") from exc
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
     if result.returncode != 0:
         temp_path.unlink(missing_ok=True)
         raise MediaError(

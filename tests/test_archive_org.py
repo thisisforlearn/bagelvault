@@ -10,16 +10,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from plainbagel_archiver.archive_org import (
+from bagelvault.archive_org import (
     ArchiveOrgClient,
     _clean_metadata,
     _file_size,
     _metadata_first,
 )
-from plainbagel_archiver.artifacts import Artifact
-from plainbagel_archiver.config import ArchiveCredentials
-from plainbagel_archiver.errors import ItemCollisionError, UploadVerificationError
-from plainbagel_archiver.utils import sha256_file
+from bagelvault.artifacts import Artifact
+from bagelvault.config import ArchiveCredentials
+from bagelvault.errors import ItemCollisionError, UploadVerificationError
+from bagelvault.utils import sha256_file
 
 
 class FakeItem:

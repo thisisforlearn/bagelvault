@@ -47,7 +47,7 @@ Do not claim that this tool or the archiver has authority to license the work.
 After 50+ items are published, run:
 
 ```bash
-python -m plainbagel_archiver collection-request
+python -m bagelvault collection-request
 ```
 
 Review the generated list, verify the links, and send the request to
@@ -65,7 +65,7 @@ non-existent collection; `run` checks the collection exists before uploading.
 After the collection exists:
 
 ```bash
-python -m plainbagel_archiver migrate-collection --collection theplainbagel-archive
+python -m bagelvault migrate-collection --collection theplainbagel-archive
 ```
 
 This adds the new collection while retaining existing membership. Then update

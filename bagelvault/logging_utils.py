@@ -36,7 +36,7 @@ def configure_logging(
     secrets: list[str] | None = None,
 ) -> logging.Logger:
     logs_dir.mkdir(parents=True, exist_ok=True)
-    root = logging.getLogger("plainbagel")
+    root = logging.getLogger("bagelvault")
     root.setLevel(level)
     root.handlers.clear()
     root.propagate = False
