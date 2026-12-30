@@ -376,6 +376,25 @@ Downloads stop when free disk (on the `videos/` drive) drops below
 `min_free_gb`; upload, then continue. Local files are deleted after a
 successful upload when `cleanup_after_upload = true` (the default).
 
+### Stopping and resuming
+
+Stop anytime with Ctrl+C or `pause` — then just rerun the same command.
+Resume guarantees:
+
+- Downloads continue from yt-dlp `.part` files; corrupt fragment
+  sidecars left by a hard kill are detected, removed, and retried cleanly.
+- Muxing writes a temp file, validates it, then atomically replaces the
+  output — an interrupted mux never leaves a half-written rendition, and
+  finished renditions are reused without re-muxing.
+- A stopped attempt is **refunded**, never counted as a failure, so
+  repeated stops cannot exhaust `max_attempts`.
+- Uploads skip files already on archive.org (size + MD5), including files
+  that landed despite an S3-overload error; an interrupted item resumes
+  from its first missing file.
+- Already-downloaded bundles upload from cached metadata without
+  contacting YouTube again. A `downloaded` record whose local bundle was
+  deleted by hand is automatically requeued for download.
+
 ## Long runs: internet outages and progress
 
 Built for runs that last hours:

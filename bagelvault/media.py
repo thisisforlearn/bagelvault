@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -301,10 +302,10 @@ def mux_rendition(
             timeout=7200,
         )
     except subprocess.TimeoutExpired as exc:
-        temp_path.unlink(missing_ok=True)
+        _unlink_quiet(temp_path)
         raise MediaError(f"ffmpeg timed out while creating {output_path.name}") from exc
     except BaseException:
-        temp_path.unlink(missing_ok=True)
+        _unlink_quiet(temp_path)  # an orphaned ffmpeg may still hold it open
         raise
     if result.returncode != 0:
         temp_path.unlink(missing_ok=True)
@@ -322,9 +323,14 @@ def mux_rendition(
         )
         os.replace(temp_path, output_path)
     except Exception:
-        temp_path.unlink(missing_ok=True)
+        _unlink_quiet(temp_path)
         raise
     return output_path
+
+
+def _unlink_quiet(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def _mp4_tag(codec: str) -> str:

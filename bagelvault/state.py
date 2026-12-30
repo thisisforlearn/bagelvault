@@ -162,12 +162,16 @@ class StateStore:
                 self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def reset_stale(self) -> int:
+        # An interrupted attempt is not a failure: refund it, so stopping
+        # (Ctrl+C / kill) and resuming never burns attempts toward
+        # max_attempts for work that never completed.
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
         with self.connection:
             cursor = self.connection.execute(
                 f"""
                 UPDATE videos
-                SET status = ?, updated_at = ?, last_error = ?
+                SET status = ?, updated_at = ?, last_error = ?,
+                    attempts = MAX(attempts - 1, 0)
                 WHERE status IN ({placeholders})
                 """,
                 (

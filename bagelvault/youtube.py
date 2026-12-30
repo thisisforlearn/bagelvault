@@ -356,7 +356,8 @@ class YtDlpClient:
             ]
 
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
-        for _attempt in range(2):
+        part_cleaned = False
+        for _attempt in range(3):
             args = _args()
             result = self._run_with_progress(args, output_path.name)
             if result.returncode == 0:
@@ -367,6 +368,20 @@ class YtDlpClient:
             if (strong_block or forbidden) and self._can_escalate():
                 self._escalate_to_auth("media download blocked")
                 continue  # one retry with cookies (fresh args and URLs)
+            if not part_cleaned and _is_corrupt_part_error(result.stderr):
+                # A killed/interrupted download can leave fragment sidecars
+                # inconsistent ("...video-230.mp4.part-Frag62: No such file
+                # or directory", seen in the field). Drop the sidecars and
+                # retry the format once from a clean slate instead of
+                # failing this video on every resume.
+                part_cleaned = True
+                _cleanup_part_sidecars(output_path)
+                self.logger.warning(
+                    "Corrupt .part sidecars for %s format %s removed; retrying cleanly",
+                    video_id,
+                    format_id,
+                )
+                continue
             detail = _sanitize_warning(redact(_tail(result.stderr), self._secrets()))
             if strong_block:
                 blocked = True
@@ -736,6 +751,17 @@ def _select_subtitle_track(tracks: list[Any]) -> dict[str, Any] | None:
     preference = {"vtt": 0, "srt": 1, "json3": 2}
     valid.sort(key=lambda track: preference.get(str(track.get("ext") or ""), 9))
     return valid[0]
+
+
+def _is_corrupt_part_error(text: str) -> bool:
+    lowered = text.lower()
+    return ".part" in lowered and "no such file or directory" in lowered
+
+
+def _cleanup_part_sidecars(output_path: Path) -> None:
+    for sidecar in output_path.parent.glob(f"{output_path.name}.part*"):
+        sidecar.unlink(missing_ok=True)
+    output_path.with_name(f"{output_path.name}.ytdl").unlink(missing_ok=True)
 
 
 def _language_matches(language: str, patterns: list[str]) -> bool:

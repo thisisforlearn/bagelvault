@@ -199,6 +199,36 @@ def test_fetch_video_info_bot_block_classified(tmp_path, logger, monkeypatch) ->
         client.fetch_video_info("AbC_-123xyZ")
 
 
+def test_download_format_cleans_corrupt_part_and_retries(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    output = tmp_path / "video-230.mp4"
+    stray = tmp_path / "video-230.mp4.part-Frag62"
+    stray.write_bytes(b"frag")
+    calls: list[list[str]] = []
+
+    def _fake_run(args, label):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                args,
+                1,
+                "",
+                f"ERROR: Unable to download video: [Errno 2] No such file or directory: '{stray}'",
+            )
+        output.write_bytes(b"fake-media")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(client, "_run_with_progress", _fake_run)
+    got = client.download_format("AbC_-123xyZ", "230", output)
+    assert got == output
+    assert len(calls) == 2
+    assert not stray.exists()  # corrupt sidecar removed before the retry
+
+
 def test_fetch_escalates_to_cookies_and_retries(tmp_path, logger, monkeypatch) -> None:
     import json
     import subprocess

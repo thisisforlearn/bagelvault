@@ -151,6 +151,57 @@ def test_remote_collision_marks_failed(app_config, tmp_path) -> None:
         store.close()
 
 
+def test_downloaded_prior_reuses_cached_info_without_youtube(
+    app_config, tmp_path, monkeypatch
+) -> None:
+    import json as _json
+
+    from bagelvault.runner import _fetch_or_cached_info
+    from bagelvault.state import STATUS_DOWNLOADED
+
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    bundle_dir = app_config.downloads_dir / "AbC_-123xyZ" / "bundle"
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "source.info.json").write_text(
+        _json.dumps({"id": "AbC_-123xyZ", "title": "cached"}), encoding="utf-8"
+    )
+
+    def _live_fetch(video_id):
+        raise AssertionError("YouTube must not be contacted for a downloaded bundle")
+
+    monkeypatch.setattr(runner.youtube, "fetch_video_info", _live_fetch)
+    logger = __import__("logging").getLogger("test")
+    info = _fetch_or_cached_info(
+        app_config, runner.youtube, logger, "AbC_-123xyZ", False, STATUS_DOWNLOADED
+    )
+    assert info["title"] == "cached"
+
+
+def test_requeue_missing_bundles(app_config, tmp_path) -> None:
+    from bagelvault.state import STATUS_DOWNLOADED
+
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    store.open()
+    try:
+        store.upsert_many(
+            [
+                DiscoveredVideo("AAAAAAAAAAA", "u", "missing bundle"),
+                DiscoveredVideo("BBBBBBBBBBB", "u", "has bundle"),
+            ]
+        )
+        store.set_status("AAAAAAAAAAA", STATUS_DOWNLOADED)
+        store.set_status("BBBBBBBBBBB", STATUS_DOWNLOADED)
+        bundle_dir = app_config.downloads_dir / "BBBBBBBBBBB" / "bundle"
+        bundle_dir.mkdir(parents=True)
+        (bundle_dir / "source.info.json").write_text("{}", encoding="utf-8")
+        runner._requeue_missing_bundles(store)
+        assert store.get("AAAAAAAAAAA").status == "pending"
+        assert store.get("BBBBBBBBBBB").status == STATUS_DOWNLOADED
+    finally:
+        store.close()
+
+
 def test_blocked_video_refunds_attempt_and_is_not_failed(app_config, tmp_path, monkeypatch) -> None:
     runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
     store = _prepared_store(tmp_path)

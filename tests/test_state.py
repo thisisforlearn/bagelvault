@@ -47,7 +47,9 @@ def test_stale_and_retry_reset(tmp_path) -> None:
         store.upsert_many(_videos())
         store.start_attempt("aaaaaaaaaaa")
         assert store.reset_stale() == 1
-        assert store.get("aaaaaaaaaaa").status == "interrupted"
+        record = store.get("aaaaaaaaaaa")
+        assert record.status == "interrupted"
+        assert record.attempts == 0  # interrupted attempt refunded, not burned
         store.start_attempt("aaaaaaaaaaa")
         store.set_status("aaaaaaaaaaa", STATUS_FAILED, error="x")
         assert store.reset_failed() == 1

@@ -152,10 +152,16 @@ def _fetch_or_cached_info(
     logger: logging.Logger,
     video_id: str,
     reuse_cached: bool,
+    prior_status: str | None = None,
 ) -> dict[str, Any]:
+    cached = config.downloads_dir / video_id / "bundle" / "source.info.json"
+    # A bundle already built locally (downloaded/prepared) is resumed from
+    # its cached metadata without contacting YouTube at all — stopping and
+    # resuming an upload must never refetch (or re-plan) a finished bundle.
+    if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED) and cached.exists():
+        reuse_cached = True
     if not reuse_cached:
         return youtube.fetch_video_info(video_id)
-    cached = config.downloads_dir / video_id / "bundle" / "source.info.json"
     if not cached.exists():
         raise ArchiverError(
             f"No cached source.info.json for {video_id}; rerun without --reuse-info"
@@ -395,6 +401,7 @@ class ArchiverRunner:
         deadline = started + self.config.session_minutes * 60
         with RunLock(self.config.lock_path), StateStore(self.config.database_path) as store:
             store.reset_stale()
+            self._requeue_missing_bundles(store)
             wanted = set(options.only_ids)
 
             def _uploadable(record) -> bool:
@@ -449,6 +456,27 @@ class ArchiverRunner:
                         )
         report.elapsed_seconds = time.monotonic() - started
         return report
+
+    def _requeue_missing_bundles(self, store: StateStore) -> None:
+        """A `downloaded` record whose local bundle vanished (manual
+        cleanup, partial delete after a kill) can never upload; send it
+        back to pending so download rebuilds it instead of wedging."""
+        for record in store.list_all():
+            if record.status != STATUS_DOWNLOADED:
+                continue
+            bundle_info = (
+                self.config.downloads_dir / record.video_id / "bundle" / "source.info.json"
+            )
+            if not bundle_info.is_file():
+                self.logger.warning(
+                    "Downloaded record %s has no local bundle; requeueing for download",
+                    record.video_id,
+                )
+                store.set_status(
+                    record.video_id,
+                    STATUS_PENDING,
+                    error="Local bundle missing; requeued for download",
+                )
 
     def _outage_now(self, task_host: str = "www.youtube.com") -> bool:
         """True if the health quorum is down OR the phase-relevant task host
@@ -889,7 +917,7 @@ class ArchiverRunner:
         item_id: str | None = None
         try:
             self.logger.info("Processing https://www.youtube.com/watch?v=%s", video_id)
-            info = self._fetch_video_info(video_id, reuse_cached_info)
+            info = self._fetch_video_info(video_id, reuse_cached_info, prior_status)
             store.update_metadata(
                 video_id,
                 title=str(info.get("title") or ""),
@@ -1024,8 +1052,12 @@ class ArchiverRunner:
             else:
                 self.logger.exception("Video %s failed unexpectedly", video_id)
 
-    def _fetch_video_info(self, video_id: str, reuse_cached: bool) -> dict[str, Any]:
-        return _fetch_or_cached_info(self.config, self.youtube, self.logger, video_id, reuse_cached)
+    def _fetch_video_info(
+        self, video_id: str, reuse_cached: bool, prior_status: str | None = None
+    ) -> dict[str, Any]:
+        return _fetch_or_cached_info(
+            self.config, self.youtube, self.logger, video_id, reuse_cached, prior_status
+        )
 
     def _cleanup(self, video_id: str) -> None:
         if not self.config.cleanup_after_upload:
