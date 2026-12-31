@@ -222,6 +222,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        client.progress_bars = self.config.upload_max_concurrency <= 1
         hf_client = self._make_hf_client()
         keep_awake()
         report = RunReport()
@@ -464,6 +465,7 @@ class ArchiverRunner:
             if not collection_exists(self.config.collection):
                 raise ArchiverError(f"Collection {self.config.collection!r} does not exist")
             workers = min(max(1, self.config.upload_item_parallelism), len(records))
+            client.progress_bars = workers <= 1 and self.config.upload_max_concurrency <= 1
             if workers > 1:
                 self._upload_parallel(
                     store, client, hf_client, records, report, options, deadline, workers

@@ -93,6 +93,13 @@ class AdaptiveLimiter:
         self._value = max(float(self._min), self._value / 2)
 
 
+def _is_congested(elapsed_seconds: float, size_bytes: int) -> bool:
+    """Latency signal: a large file crawling far below normal IA speed
+    means the server is saturating even though no error was raised."""
+    mib = size_bytes / (1024 * 1024)
+    return mib >= 10 and elapsed_seconds / mib > 60
+
+
 @dataclass(frozen=True)
 class ArchiveResult:
     identifier: str
@@ -142,6 +149,9 @@ class ArchiveOrgClient:
         # items share the same global in-flight cap, so archive.org never
         # sees more concurrent files than AIMD currently allows.
         self._upload_limiter = AdaptiveLimiter(config.upload_max_concurrency, initial=3.0)
+        # Library tqdm bars garble badly under parallelism; the runner
+        # turns these off unless effectively sequential.
+        self.progress_bars = True
         self._upload_gate = threading.Condition()
         self._upload_inflight = 0
 
@@ -402,6 +412,7 @@ class ArchiveOrgClient:
                 if cancelled.is_set():
                     raise _UploadCancelled
                 self._upload_inflight += 1
+            started = time.monotonic()
             try:
                 result = self._upload_one_file(item, bundle, artifact, upload_metadata)
             except ArchiveOverloadedError:
@@ -412,7 +423,17 @@ class ArchiveOrgClient:
                 cancelled.set()
                 raise
             else:
-                limiter.on_success()
+                elapsed = time.monotonic() - started
+                if _is_congested(elapsed, artifact.size):
+                    limiter.on_overload()
+                    self.logger.warning(
+                        "Upload of %s is crawling (%.0fs/MiB); reducing concurrency to %d",
+                        artifact.remote_name,
+                        elapsed / max(artifact.size / (1024 * 1024), 0.001),
+                        limiter.current(),
+                    )
+                else:
+                    limiter.on_success()
                 return result
             finally:
                 with self._upload_gate:
@@ -487,7 +508,12 @@ class ArchiveOrgClient:
                     checksum=True,
                     verify=True,
                     queue_derive=False,
-                    verbose=bool(sys.stderr and sys.stderr.isatty()),
+                    verbose=bool(
+                        sys.stderr
+                        and sys.stderr.isatty()
+                        and self.progress_bars
+                        and self.config.upload_max_concurrency <= 1
+                    ),
                     retries=0,
                     retries_sleep=self.config.upload_retries_sleep,
                     request_kwargs={"timeout": self.config.upload_timeout_seconds},

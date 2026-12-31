@@ -17,6 +17,7 @@ from bagelvault.archive_org import (
     ArchiveOrgClient,
     _clean_metadata,
     _file_size,
+    _is_congested,
     _metadata_first,
     is_archive_overloaded,
 )
@@ -62,6 +63,40 @@ def test_hash_cache_and_invalidation(tmp_path) -> None:
 
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
     assert sha256_file(path) != first  # mtime change invalidates
+
+
+def test_congestion_detection() -> None:
+    mib = 1024 * 1024
+    assert _is_congested(1200, 10 * mib)  # 120s/MiB on a big file: congested
+    assert not _is_congested(20, 10 * mib)  # healthy 2s/MiB
+    assert not _is_congested(1200, 1 * mib)  # small files ignored (startup noise)
+
+
+def test_parallel_mode_disables_library_progress_bars(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    captured: dict = {}
+
+    class RecordingItem:
+        exists = False
+        metadata = None
+        identifier = bundle.identifier
+        item_metadata = None
+
+        def upload(self, files, metadata, **kwargs):
+            captured.update(kwargs)
+            return [SimpleNamespace(status_code=200)]
+
+    client = ArchiveOrgClient(
+        app_config, ArchiveCredentials("access123", "secret123"), logger
+    )  # shipped config: upload_max_concurrency=8 (parallel)
+    client._get_item = lambda *a, **k: RecordingItem()
+    assert (
+        client._upload_one_file(
+            RecordingItem(), bundle, bundle.artifacts[0], {"youtube_id": "AbC_-123xyZ"}
+        )
+        == 1
+    )
+    assert captured.get("verbose") is False
 
 
 def test_adaptive_limiter_aimd() -> None:
