@@ -53,6 +53,9 @@ upload_retries_sleep = 30
 # toward this cap while archive.org is fast/quiet, halves instantly on
 # overload or transport errors, never below 1. Set 1 for sequential.
 upload_max_concurrency = 8
+# Items uploaded in parallel by `upload` (each still bounded globally by
+# upload_max_concurrency concurrent files). 1 = fully sequential.
+upload_item_parallelism = 4
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600
 verify_poll_seconds = 20

@@ -7,7 +7,9 @@ import json
 import logging
 import math
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -202,6 +204,7 @@ class ArchiverRunner:
     def __init__(self, config: AppConfig, logger: logging.Logger):
         self.config = config
         self.logger = logger
+        self._hf_lock = threading.Lock()  # HfApi calls are serialized across workers
         self.youtube = YtDlpClient(config, logger)
         self.builder = BundleBuilder(config, self.youtube, logger)
 
@@ -457,41 +460,121 @@ class ArchiverRunner:
                 return report
             if not collection_exists(self.config.collection):
                 raise ArchiverError(f"Collection {self.config.collection!r} does not exist")
-            for number, record in enumerate(records, 1):
-                if self._pause_requested():
-                    report.paused = True
-                    break
-                if not self._wait_online(report, deadline):
-                    break
-                self.logger.info("Upload %d/%d", number, len(records))
-                report.processed += 1
-                self._resilient(
-                    store,
-                    client,
-                    record.video_id,
-                    report,
-                    True,
-                    options.force,
-                    deadline,
-                    hf_client=hf_client,
+            workers = min(max(1, self.config.upload_item_parallelism), len(records))
+            if workers > 1:
+                self._upload_parallel(
+                    store, client, hf_client, records, report, options, deadline, workers
                 )
-                progress("All uploads", number, len(records), self.logger)
-                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
-                    break
-                current = store.get(record.video_id)
-                if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
-                    # Requeue only retryable failures with attempts left;
-                    # collisions/permanent failures stay FAILED.
-                    error_text = (current.last_error or "").lower()
-                    if (
-                        current.attempts < self.config.max_attempts
-                        and "collision" not in error_text
-                    ):
-                        self._safe_set_status(
-                            store, record.video_id, STATUS_DOWNLOADED, current.last_error
-                        )
+            else:
+                for number, record in enumerate(records, 1):
+                    if self._pause_requested():
+                        report.paused = True
+                        break
+                    if not self._wait_online(report, deadline):
+                        break
+                    self.logger.info("Upload %d/%d", number, len(records))
+                    report.processed += 1
+                    self._resilient(
+                        store,
+                        client,
+                        record.video_id,
+                        report,
+                        True,
+                        options.force,
+                        deadline,
+                        hf_client=hf_client,
+                    )
+                    progress("All uploads", number, len(records), self.logger)
+                    if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                        break
+                    self._requeue_retryable_failure(store, record.video_id)
         report.elapsed_seconds = time.monotonic() - started
         return report
+
+    def _requeue_retryable_failure(self, store: StateStore, video_id: str) -> None:
+        current = store.get(video_id)
+        if current and current.status in (STATUS_FAILED, STATUS_INTERRUPTED):
+            # Requeue only retryable failures with attempts left;
+            # collisions/permanent failures stay FAILED.
+            error_text = (current.last_error or "").lower()
+            if current.attempts < self.config.max_attempts and "collision" not in error_text:
+                self._safe_set_status(store, video_id, STATUS_DOWNLOADED, current.last_error)
+
+    def _upload_parallel(
+        self, store, client, hf_client, records, report, options, deadline, workers
+    ) -> None:
+        """Upload several items concurrently.
+
+        Each worker uses its own RunReport (merged in the main thread);
+        the shared StateStore is internally serialized, and total
+        in-flight files across all workers stay bounded by the IA
+        client's single global AIMD limiter. Blocked/overloaded/paused
+        cancels queued items; running items finish their current step.
+        """
+
+        def _one(record) -> RunReport:
+            local = RunReport()
+            if self._pause_requested():
+                local.paused = True
+                return local
+            if time.monotonic() >= deadline:
+                local.session_exhausted = True
+                return local
+            if not self._wait_online(local, deadline):
+                return local
+            self.logger.info("Uploading %s", record.video_id)
+            local.processed += 1
+            self._resilient(
+                store,
+                client,
+                record.video_id,
+                local,
+                True,
+                options.force,
+                deadline,
+                hf_client=hf_client,
+            )
+            if not (local.blocked or local.overloaded):
+                self._requeue_retryable_failure(store, record.video_id)
+            return local
+
+        def _merge(local: RunReport) -> None:
+            for name in (
+                "processed",
+                "completed",
+                "downloaded",
+                "skipped",
+                "failed",
+                "live",
+                "upcoming",
+                "unavailable",
+            ):
+                setattr(report, name, getattr(report, name) + getattr(local, name))
+            report.errors.extend(local.errors)
+            report.paused = report.paused or local.paused
+            report.blocked = report.blocked or local.blocked
+            report.overloaded = report.overloaded or local.overloaded
+            report.session_exhausted = report.session_exhausted or local.session_exhausted
+            report.discovered += local.discovered
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_one, record) for record in records]
+            for done, future in enumerate(as_completed(futures), 1):
+                _merge(future.result())
+                progress("All uploads", done, len(records), self.logger)
+                if report.blocked or report.overloaded:
+                    if report.blocked:
+                        self.logger.error(BLOCKED_HELP)
+                    else:
+                        self.logger.error(ARCHIVE_OVERLOADED_HELP)
+                    for other in futures:
+                        other.cancel()
+                    break
+                if self._pause_requested():
+                    report.paused = True
+                    for other in futures:
+                        other.cancel()
+                    break
 
     def _make_hf_client(self) -> HuggingFaceClient | None:
         if not self.config.huggingface_enabled:
@@ -1077,7 +1160,8 @@ class ArchiverRunner:
                 # until both platforms have this item. Overload propagates
                 # to the backoff handler below.
                 try:
-                    sent = hf_client.sync_bundle(bundle)
+                    with self._hf_lock:
+                        sent = hf_client.sync_bundle(bundle)
                 except ArchiveOverloadedError:
                     raise
                 except Exception as exc:

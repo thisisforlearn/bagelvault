@@ -122,6 +122,7 @@ class YtDlpClient:
         self.config = config
         self.logger = logger
         self.command = self._find_command()
+        self._http_lock = threading.Lock()  # requests.Session is not thread-safe
         self.http = requests.Session()
         self.http.headers.update(
             {
@@ -561,6 +562,10 @@ class YtDlpClient:
         return outputs
 
     def _http_get(self, url: str, *, max_bytes: int) -> bytes:
+        with self._http_lock:
+            return self._http_get_inner(url, max_bytes=max_bytes)
+
+    def _http_get_inner(self, url: str, *, max_bytes: int) -> bytes:
         last_error: Exception | None = None
         for attempt in range(1, 4):
             try:

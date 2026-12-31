@@ -175,7 +175,9 @@ def test_archive_overloaded_detection() -> None:
     assert not is_archive_overloaded("authentication failed")
 
 
-def _bundle_for(tmp_path, name="video.mp4"):
+def _bundle_for(
+    tmp_path, name="video.mp4", identifier="theplainbagel-AbC_-123xyZ", video_id="AbC_-123xyZ"
+):
     payload = tmp_path / name
     payload.write_bytes(b"payload")
     checksum_path = tmp_path / "SHA256SUMS"
@@ -202,8 +204,8 @@ def _bundle_for(tmp_path, name="video.mp4"):
         ),
     )
     return SimpleNamespace(
-        video_id="AbC_-123xyZ",
-        identifier="theplainbagel-AbC_-123xyZ",
+        video_id=video_id,
+        identifier=identifier,
         total_size=sum(item.size for item in artifacts),
         artifacts=artifacts,
         checksum_artifact=artifacts[1],
@@ -479,6 +481,71 @@ class SlowUploadItem(FakeUploadItem):
         finally:
             with self._lock:
                 self._active -= 1
+
+
+class GlobalSlowItem(FakeUploadItem):
+    """Shared class-level in-flight counter across all instances."""
+
+    _shared_lock = threading.Lock()
+    _shared_active = 0
+    _shared_peak = 0
+
+    @classmethod
+    def reset_peak(cls) -> None:
+        with cls._shared_lock:
+            cls._shared_active = 0
+            cls._shared_peak = 0
+
+    @classmethod
+    def peak(cls) -> int:
+        return cls._shared_peak
+
+    def upload(self, files, metadata, **kwargs):
+        cls = type(self)
+        with cls._shared_lock:
+            cls._shared_active += 1
+            cls._shared_peak = max(cls._shared_peak, cls._shared_active)
+        try:
+            time.sleep(0.05)
+            return super().upload(files, metadata, **kwargs)
+        finally:
+            with cls._shared_lock:
+                cls._shared_active -= 1
+
+
+def test_global_gate_caps_concurrency_across_bundles(app_config, logger, tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    GlobalSlowItem.reset_peak()
+    bundles = []
+    fakes = {}
+    dirs = {}
+    for suffix, vid in (("a", "AbC_-123xyZ"), ("b", "XyZ_-123AbC")):
+        subdir = tmp_path / suffix
+        subdir.mkdir()
+        bundle = _bundle_for(subdir, identifier=f"theplainbagel-{vid}", video_id=vid)
+        bundles.append(bundle)
+        fakes[bundle.identifier] = GlobalSlowItem(bundle.identifier)
+        dirs[bundle.identifier] = subdir
+    client = ArchiveOrgClient(
+        replace(app_config, upload_max_concurrency=2),
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda identifier, **kw: fakes[identifier]
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        dirs[identifier] / name
+    ).read_bytes()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda b: client.archive_bundle(b, {"youtube_id": b.video_id, "title": "A title"}),
+                bundles,
+            )
+        )
+    assert all(r.status == "complete" for r in results)
+    assert GlobalSlowItem.peak() == 2  # parallel, but never above the global cap
 
 
 class LandedThenOverloadItem(FakeUploadItem):

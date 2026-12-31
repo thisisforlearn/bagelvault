@@ -138,6 +138,12 @@ class ArchiveOrgClient:
             },
             "general": {"secure": True},
         }
+        # One adaptive window for ALL uploads through this client: parallel
+        # items share the same global in-flight cap, so archive.org never
+        # sees more concurrent files than AIMD currently allows.
+        self._upload_limiter = AdaptiveLimiter(config.upload_max_concurrency, initial=3.0)
+        self._upload_gate = threading.Condition()
+        self._upload_inflight = 0
 
     def _redact(self, value: object) -> str:
         return redact(str(value), [self.credentials.access_key, self.credentials.secret_key])
@@ -386,19 +392,16 @@ class ArchiveOrgClient:
         On failure, unstarted files are cancelled and the error
         propagates; the runner's backoff + resume skip whatever landed.
         """
-        limiter = AdaptiveLimiter(self.config.upload_max_concurrency, initial=3.0)
+        limiter = self._upload_limiter
         cancelled = threading.Event()
-        condition = threading.Condition()
-        inflight = 0
 
         def _task(artifact) -> int:
-            nonlocal inflight
-            with condition:
-                while inflight >= limiter.current() and not cancelled.is_set():
-                    condition.wait(timeout=0.5)
+            with self._upload_gate:
+                while self._upload_inflight >= limiter.current() and not cancelled.is_set():
+                    self._upload_gate.wait(timeout=0.5)
                 if cancelled.is_set():
                     raise _UploadCancelled
-                inflight += 1
+                self._upload_inflight += 1
             try:
                 result = self._upload_one_file(item, bundle, artifact, upload_metadata)
             except ArchiveOverloadedError:
@@ -412,13 +415,13 @@ class ArchiveOrgClient:
                 limiter.on_success()
                 return result
             finally:
-                with condition:
-                    inflight -= 1
-                    condition.notify_all()
+                with self._upload_gate:
+                    self._upload_inflight -= 1
+                    self._upload_gate.notify_all()
 
         ordered = sorted(pending, key=lambda a: a.size, reverse=True)
         self.logger.debug(
-            "Uploading %s: %d file(s), adaptive concurrency starts at %d (cap %d)",
+            "Uploading %s: %d file(s), adaptive concurrency at %d (cap %d)",
             bundle.identifier,
             len(ordered),
             limiter.current(),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from bagelvault.state import (
     STATUS_COMPLETE,
+    STATUS_DOWNLOADED,
     STATUS_FAILED,
     STATUS_LIVE,
     STATUS_RUNNING,
@@ -54,6 +55,36 @@ def test_stale_and_retry_reset(tmp_path) -> None:
         store.set_status("aaaaaaaaaaa", STATUS_FAILED, error="x")
         assert store.reset_failed() == 1
         assert store.get("aaaaaaaaaaa").status == "pending"
+
+
+def test_store_concurrent_workers(tmp_path) -> None:
+    import threading
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        ids = [f"video{i:06d}x" for i in range(12)]
+        store.upsert_many([DiscoveredVideo(vid, "u", "t") for vid in ids])
+        errors: list[BaseException] = []
+
+        def _worker(vid: str) -> None:
+            try:
+                for _ in range(5):
+                    store.start_attempt(vid)
+                    store.set_status(vid, STATUS_DOWNLOADED)
+                    store.get(vid)
+                    store.refund_attempt(vid)
+            except BaseException as exc:  # collected and asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(vid,)) for vid in ids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        for vid in ids:
+            record = store.get(vid)
+            assert record.status == STATUS_DOWNLOADED
+            assert record.attempts == 0  # 5 starts paired with 5 refunds, no lost updates
 
 
 def test_only_ids_filter(tmp_path) -> None:

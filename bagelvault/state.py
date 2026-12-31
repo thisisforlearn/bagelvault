@@ -3,14 +3,32 @@
 
 from __future__ import annotations
 
+import functools
 import sqlite3
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from .errors import StateError
 from .logging_utils import redact
 from .utils import utc_iso
+
+T = TypeVar("T")
+
+
+def _serialized(method: Callable[..., T]) -> Callable[..., T]:
+    """Serialize one store operation at a time (parallel upload workers
+    share this store; each method's transaction stays atomic)."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
 
 SCHEMA_VERSION = 1
 
@@ -70,6 +88,7 @@ class StateStore:
     def __init__(self, path: Path):
         self.path = path
         self._connection: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     def __enter__(self) -> StateStore:
         self.open()
@@ -83,7 +102,7 @@ class StateStore:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            connection = sqlite3.connect(self.path, timeout=30)
+            connection = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
             connection.row_factory = sqlite3.Row
             mode_row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
             if mode_row is None or str(mode_row[0]).lower() != "wal":
@@ -161,6 +180,7 @@ class StateStore:
                 )
                 self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
+    @_serialized
     def reset_stale(self) -> int:
         # An interrupted attempt is not a failure: refund it, so stopping
         # (Ctrl+C / kill) and resuming never burns attempts toward
@@ -183,6 +203,7 @@ class StateStore:
             )
         return cursor.rowcount
 
+    @_serialized
     def upsert_many(self, videos: Iterable[DiscoveredVideo]) -> int:
         now = utc_iso()
         rows = [
@@ -223,18 +244,21 @@ class StateStore:
             )
         return len(rows)
 
+    @_serialized
     def get(self, video_id: str) -> VideoRecord | None:
         row = self.connection.execute(
             "SELECT * FROM videos WHERE video_id = ?", (video_id,)
         ).fetchone()
         return _record(row) if row else None
 
+    @_serialized
     def list_all(self) -> list[VideoRecord]:
         rows = self.connection.execute(
             "SELECT * FROM videos ORDER BY first_seen_at, video_id"
         ).fetchall()
         return [_record(row) for row in rows]
 
+    @_serialized
     def candidates(
         self,
         *,
@@ -274,6 +298,7 @@ class StateStore:
         rows = self.connection.execute(sql, parameters).fetchall()
         return [_record(row) for row in rows]
 
+    @_serialized
     def start_attempt(self, video_id: str) -> None:
         now = utc_iso()
         with self.connection:
@@ -289,6 +314,7 @@ class StateStore:
         if cursor.rowcount != 1:
             raise StateError(f"Unknown video in state database: {video_id}")
 
+    @_serialized
     def set_status(
         self,
         video_id: str,
@@ -312,6 +338,7 @@ class StateStore:
         if cursor.rowcount != 1:
             raise StateError(f"Unknown video in state database: {video_id}")
 
+    @_serialized
     def mark_complete(self, video_id: str, item_id: str) -> None:
         now = utc_iso()
         with self.connection:
@@ -327,6 +354,7 @@ class StateStore:
         if cursor.rowcount != 1:
             raise StateError(f"Unknown video in state database: {video_id}")
 
+    @_serialized
     def update_metadata(
         self,
         video_id: str,
@@ -350,6 +378,7 @@ class StateStore:
                 (title, upload_date, duration, item_id, utc_iso(), video_id),
             )
 
+    @_serialized
     def refund_attempt(self, video_id: str) -> None:
         with self.connection:
             self.connection.execute(
@@ -357,12 +386,14 @@ class StateStore:
                 (video_id,),
             )
 
+    @_serialized
     def counts(self) -> dict[str, int]:
         rows = self.connection.execute(
             "SELECT status, COUNT(*) AS total FROM videos GROUP BY status"
         ).fetchall()
         return {row["status"]: int(row["total"]) for row in rows}
 
+    @_serialized
     def complete_records(self) -> list[VideoRecord]:
         rows = self.connection.execute(
             "SELECT * FROM videos WHERE status = ? ORDER BY completed_at, video_id",
@@ -370,6 +401,7 @@ class StateStore:
         ).fetchall()
         return [_record(row) for row in rows]
 
+    @_serialized
     def reset_failed(self) -> int:
         with self.connection:
             cursor = self.connection.execute(
@@ -382,6 +414,7 @@ class StateStore:
             )
         return cursor.rowcount
 
+    @_serialized
     def checkpoint(self) -> None:
         self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 

@@ -25,6 +25,7 @@ from .constants import (
     DEFAULT_MIN_FREE_GB,
     DEFAULT_SESSION_MINUTES,
     DEFAULT_SUB_LANGS,
+    DEFAULT_UPLOAD_ITEM_PARALLELISM,
     DEFAULT_UPLOAD_MAX_CONCURRENCY,
     DEFAULT_UPLOAD_RETRIES,
     DEFAULT_UPLOAD_RETRIES_SLEEP,
@@ -79,6 +80,7 @@ KNOWN_KEYS = frozenset(
         "upload_retries",
         "upload_retries_sleep",
         "upload_max_concurrency",
+        "upload_item_parallelism",
         "upload_timeout_seconds",
         "verify_timeout_seconds",
         "verify_poll_seconds",
@@ -133,6 +135,7 @@ class AppConfig:
     huggingface_repo_id: str = ""
     huggingface_private: bool = False
     upload_max_concurrency: int = 8
+    upload_item_parallelism: int = 4
 
     @property
     def state_dir(self) -> Path:
@@ -174,6 +177,7 @@ class AppConfig:
         huggingface_enabled: bool | None = None,
         huggingface_repo_id: str | None = None,
         huggingface_private: bool | None = None,
+        upload_item_parallelism: int | None = None,
         permission_acknowledged: bool | None = None,
         cleanup_after_upload: bool | None = None,
         session_minutes: int | None = None,
@@ -218,6 +222,14 @@ class AppConfig:
             changes["huggingface_repo_id"] = _validate_hf_repo_id(huggingface_repo_id)
         if huggingface_private is not None:
             changes["huggingface_private"] = huggingface_private
+        if upload_item_parallelism is not None:
+            if isinstance(upload_item_parallelism, bool) or not isinstance(
+                upload_item_parallelism, int
+            ):
+                raise ConfigError("upload_item_parallelism must be an integer")
+            if not 1 <= upload_item_parallelism <= 8:
+                raise ConfigError("upload_item_parallelism must be between 1 and 8")
+            changes["upload_item_parallelism"] = upload_item_parallelism
         if permission_acknowledged is not None:
             changes["permission_acknowledged"] = permission_acknowledged
         if cleanup_after_upload is not None:
@@ -419,6 +431,9 @@ def load_config(path: Path) -> AppConfig:
         upload_max_concurrency=integer(
             "upload_max_concurrency", DEFAULT_UPLOAD_MAX_CONCURRENCY, minimum=1
         ),
+        upload_item_parallelism=_upload_item_parallelism(
+            integer("upload_item_parallelism", DEFAULT_UPLOAD_ITEM_PARALLELISM, minimum=1)
+        ),
         upload_timeout_seconds=integer(
             "upload_timeout_seconds", DEFAULT_UPLOAD_TIMEOUT, minimum=30
         ),
@@ -436,6 +451,12 @@ def load_config(path: Path) -> AppConfig:
         huggingface_private=boolean("huggingface_private", False),
     )
     return config
+
+
+def _upload_item_parallelism(value: int) -> int:
+    if value > 8:
+        raise ConfigError("upload_item_parallelism must be between 1 and 8")
+    return value
 
 
 HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
