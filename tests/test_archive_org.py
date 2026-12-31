@@ -28,7 +28,7 @@ from bagelvault.errors import (
     RemoteIndexingPendingError,
     UploadVerificationError,
 )
-from bagelvault.utils import sha256_file
+from bagelvault.utils import md5_file, sha256_file
 
 
 class FakeItem:
@@ -48,6 +48,20 @@ class FakeItem:
     def modify_metadata(self, metadata, **kwargs):
         self.modified = metadata
         return None
+
+
+def test_hash_cache_and_invalidation(tmp_path) -> None:
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"hello")
+    first = sha256_file(path)
+    assert sha256_file(path) == first  # cached
+    assert md5_file(path) == md5_file(path)
+    path.write_bytes(b"world")  # same size, new mtime
+    stat = path.stat()
+    import os
+
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert sha256_file(path) != first  # mtime change invalidates
 
 
 def test_adaptive_limiter_aimd() -> None:
@@ -245,8 +259,9 @@ def test_landed_file_not_reuploaded_after_overload_error(app_config, logger, tmp
     ).read_bytes()
     result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
     assert result.status == "complete"
-    # Each file sent exactly once: the landed first file was not re-uploaded.
-    assert fake.calls == [artifact.remote_name for artifact in bundle.artifacts]
+    # Each file sent exactly once: the landed file was not re-uploaded.
+    # (Order is largest-first now, so compare as multisets.)
+    assert sorted(fake.calls) == sorted(artifact.remote_name for artifact in bundle.artifacts)
 
 
 def test_transient_file_failure_retried_once(app_config, logger, tmp_path) -> None:
@@ -265,8 +280,10 @@ def test_transient_file_failure_retried_once(app_config, logger, tmp_path) -> No
     ).read_bytes()
     result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
     assert result.status == "complete"
-    first = bundle.artifacts[0].remote_name
-    assert fake.calls.count(first) == 2  # one failure + one successful retry
+    # Exactly one file was sent twice (its failure + successful retry);
+    # which one depends on largest-first submission order.
+    counts = {name: fake.calls.count(name) for name in fake.calls}
+    assert sorted(counts.values()) == [1, 1, 2]
 
 
 def test_metadata_helpers() -> None:

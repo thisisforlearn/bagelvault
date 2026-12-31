@@ -203,6 +203,20 @@ def test_requeue_missing_bundles(app_config, tmp_path) -> None:
         store.close()
 
 
+def test_stable_captured_at_reuses_existing_manifest(app_config, tmp_path) -> None:
+    import json as _json
+
+    from bagelvault.runner import _stable_captured_at
+
+    assert _stable_captured_at(app_config, "AbC_-123xyZ").endswith("+00:00")
+    bundle_dir = app_config.downloads_dir / "AbC_-123xyZ" / "bundle"
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "archive-manifest.json").write_text(
+        _json.dumps({"generated_at": "2026-01-02T03:04:05+00:00"}), encoding="utf-8"
+    )
+    assert _stable_captured_at(app_config, "AbC_-123xyZ") == "2026-01-02T03:04:05+00:00"
+
+
 def test_blocked_video_refunds_attempt_and_is_not_failed(app_config, tmp_path, monkeypatch) -> None:
     runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
     store = _prepared_store(tmp_path)

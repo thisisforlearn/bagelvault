@@ -148,6 +148,26 @@ class RunLock:
         # processes can hold "the" lock on different inodes/files.
 
 
+def _stable_captured_at(config: AppConfig, video_id: str) -> str:
+    """Reuse the manifest timestamp from a previous attempt when present.
+
+    metadata.json/manifest embed this timestamp; minting a fresh one per
+    attempt made those files (and SHA256SUMS) differ on every resume,
+    forcing pointless re-sends. Same video + same bundle = same bytes.
+    """
+    manifest = config.downloads_dir / video_id / "bundle" / "archive-manifest.json"
+    try:
+        existing = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return utc_iso()
+    if isinstance(existing, dict):
+        for key in ("generated_at", "captured_at"):
+            value = existing.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return utc_iso()
+
+
 def _fetch_or_cached_info(
     config: AppConfig,
     youtube: YtDlpClient,
@@ -1036,7 +1056,7 @@ class ArchiverRunner:
                 duration=_duration_int(info),
             )
             plan = build_archive_plan(info)
-            captured_at = utc_iso()
+            captured_at = _stable_captured_at(self.config, video_id)
             aux_dir = self.config.downloads_dir / video_id / "aux"
             if reuse_cached_info and aux_dir.is_dir():
                 auxiliary = _cached_auxiliary(aux_dir)

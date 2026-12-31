@@ -7,6 +7,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
@@ -84,20 +85,49 @@ def human_duration(seconds: int | float | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+# Hash cache keyed by (path, size, mtime_ns): bundle files are immutable
+# once validated (muxing replaces atomically, which changes mtime), so a
+# resume/retry pass re-hashing hundreds of MiB per file every attempt was
+# pure waste. mtime+size change invalidates automatically.
+_hash_cache: dict[tuple, str] = {}
+_hash_cache_lock = threading.Lock()
+
+
+def _hash_cache_key(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return (str(path), stat.st_size, stat.st_mtime_ns)
+
+
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    key = _hash_cache_key(path)
+    with _hash_cache_lock:
+        cached = _hash_cache.get(("sha256", *key))
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    value = digest.hexdigest()
+    with _hash_cache_lock:
+        _hash_cache[("sha256", *key)] = value
+    return value
 
 
 def md5_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    key = _hash_cache_key(path)
+    with _hash_cache_lock:
+        cached = _hash_cache.get(("md5", *key))
+    if cached is not None:
+        return cached
     digest = hashlib.md5()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    value = digest.hexdigest()
+    with _hash_cache_lock:
+        _hash_cache[("md5", *key)] = value
+    return value
 
 
 def sha256_stream(handle: BinaryIO, chunk_size: int = 1024 * 1024) -> str:
