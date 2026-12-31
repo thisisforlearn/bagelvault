@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import logging
 
-from bagelvault.dashboard import UploadProgress, format_dashboard, upload_dashboard
+from bagelvault.dashboard import (
+    UploadProgress,
+    _Renderer,
+    format_dashboard,
+    upload_dashboard,
+)
 
 
 def test_tracker_events_and_idempotent_done() -> None:
@@ -50,6 +55,35 @@ def test_download_progress_in_dashboard() -> None:
     assert item.phase == "downloading"
     lines = format_dashboard(tracker.snapshot(), rate_mib_s=0.0, concurrency=1, width=200)
     assert any("downloading video-720p.mp4" in line and "62%" in line for line in lines)
+
+
+def test_renderer_skips_unchanged_frames(monkeypatch) -> None:
+    class FakeTty:
+        def __init__(self):
+            self.text = ""
+
+        def isatty(self):
+            return True
+
+        def write(self, data):
+            self.text += data
+
+        def flush(self):
+            pass
+
+    tty = FakeTty()
+    monkeypatch.setattr("bagelvault.dashboard.sys.stderr", tty)
+    tracker = UploadProgress()
+    tracker.register("AbC_-123xyZ")
+    renderer = _Renderer(tracker, logging.getLogger("t"), lambda: 1, True)
+    renderer._render_once()
+    after_first = tty.text
+    assert "\033[10A" in after_first  # reserved space then moved to block top
+    renderer._render_once()
+    assert tty.text == after_first  # unchanged state: no redraw spam
+    tracker.set_phase("AbC_-123xyZ", "uploading")
+    renderer._render_once()
+    assert tty.text.count("\033[10A") == 2  # changed state redraws from block top
 
 
 def test_format_dashboard_lines() -> None:

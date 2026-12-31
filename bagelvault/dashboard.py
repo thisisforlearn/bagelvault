@@ -11,6 +11,7 @@ garble each other's output.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -211,6 +212,24 @@ def format_dashboard(
     return lines[:10]
 
 
+def _enable_windows_vt() -> bool:
+    """Enable VIRTUAL_TERMINAL_PROCESSING on stderr (legacy conhost
+    otherwise ignores ANSI escapes and the dashboard just appends)."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-12)  # STD_ERROR_HANDLE
+        mode = ctypes.c_ulong()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
 class _Renderer(threading.Thread):
     def __init__(
         self,
@@ -227,6 +246,7 @@ class _Renderer(threading.Thread):
         self._stop_event = threading.Event()
         self._samples: deque[tuple[float, int]] = deque(maxlen=40)
         self._lines_drawn = 0
+        self._last_signature: tuple[str, ...] | None = None
 
     def _rate(self) -> float:
         now = time.monotonic()
@@ -247,10 +267,20 @@ class _Renderer(threading.Thread):
             concurrency=self._concurrency_fn(),
             width=width,
         )
+        signature = tuple(lines)
+        if signature == self._last_signature:
+            return  # unchanged: skip the redraw entirely (no flicker/spam)
+        self._last_signature = signature
         if self._tty:
             out = sys.stderr
             if self._lines_drawn:
-                out.write(f"\033[{self._lines_drawn - 1}A")  # cursor up
+                # Cursor sits one line past the block (after final \n):
+                # move up the full block height back to its first line.
+                out.write(f"\033[{self._lines_drawn}A")
+            else:
+                # Reserve scroll space first so cursor-up never clamps.
+                out.write("\n" * len(lines))
+                out.write(f"\033[{len(lines)}A")
             for line in lines:
                 out.write(f"\r\033[K{line}\n")
             self._lines_drawn = len(lines)
@@ -259,7 +289,7 @@ class _Renderer(threading.Thread):
             self._logger.info("%s", lines[0])
 
     def run(self) -> None:
-        interval = 0.5 if self._tty else 30.0
+        interval = 1.0 if self._tty else 30.0
         while not self._stop_event.wait(interval):
             self._render_once()
 
@@ -287,7 +317,7 @@ def upload_dashboard(
     concurrency_fn=lambda: 1,
 ) -> Generator[UploadProgress, None, None]:
     stream = sys.stderr
-    tty = bool(stream is not None and stream.isatty())
+    tty = bool(stream is not None and stream.isatty()) and _enable_windows_vt()
     restored: list[tuple[logging.Handler, int]] = []
     if tty:
         # The dashboard owns the terminal: silence console log handlers
