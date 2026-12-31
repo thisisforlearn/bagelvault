@@ -45,10 +45,12 @@ def test_dashboard_context_logs_final_summary(caplog) -> None:
     tracker.register("AbC_-123xyZ")
     tracker.register_totals("AbC_-123xyZ", 1, 100)
     logger = logging.getLogger("bagelvault.tests.dashboard")
-    with caplog.at_level(logging.INFO, logger="bagelvault.tests.dashboard"):
-        with upload_dashboard(tracker, logger, lambda: 3):
-            tracker.on_event("file_sent", "AbC_-123xyZ", "a.mp4", 100)
-            tracker.on_event("file_done", "AbC_-123xyZ", "a.mp4", 100)
-            tracker.set_phase("AbC_-123xyZ", "done")
+    with (
+        caplog.at_level(logging.INFO, logger="bagelvault.tests.dashboard"),
+        upload_dashboard(tracker, logger, lambda: 3),
+    ):
+        tracker.on_event("file_sent", "AbC_-123xyZ", "a.mp4", 100)
+        tracker.on_event("file_done", "AbC_-123xyZ", "a.mp4", 100)
+        tracker.set_phase("AbC_-123xyZ", "done")
     assert "Finished:" in caplog.text
     assert "1/1" in caplog.text
