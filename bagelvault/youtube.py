@@ -358,7 +358,8 @@ class YtDlpClient:
 
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
         part_cleaned = False
-        for _attempt in range(3):
+        forbidden_retried = False
+        for _attempt in range(4):
             args = _args()
             result = self._run_with_progress(args, output_path.name)
             if result.returncode == 0:
@@ -369,6 +370,18 @@ class YtDlpClient:
             if (strong_block or forbidden) and self._can_escalate():
                 self._escalate_to_auth("media download blocked")
                 continue  # one retry with cookies (fresh args and URLs)
+            if forbidden and not strong_block and not forbidden_retried:
+                # A lone format 403 is often a stale/expiring googlevideo
+                # URL for that one format, not a session block (seen in
+                # the field after other formats of the same video had
+                # succeeded). Retry once with a fresh extraction/URL.
+                forbidden_retried = True
+                self.logger.warning(
+                    "Format %s for %s returned HTTP 403; retrying once with fresh URL",
+                    format_id,
+                    video_id,
+                )
+                continue
             if not part_cleaned and _is_corrupt_part_error(result.stderr):
                 # A killed/interrupted download can leave fragment sidecars
                 # inconsistent ("...video-230.mp4.part-Frag62: No such file
@@ -396,6 +409,9 @@ class YtDlpClient:
                     f"{BLOCKED_HELP} yt-dlp failed for {video_id} format {format_id}: {detail}"
                 )
             raise DownloadError(f"yt-dlp failed for {video_id} format {format_id}: {detail}")
+        # A successful download proves the session is not blocked: reset
+        # the consecutive-forbidden corroboration counter.
+        self._forbidden_videos.clear()
         candidates = [output_path]
         if expected_ext:
             candidates.append(output_path.with_suffix(f".{expected_ext}"))

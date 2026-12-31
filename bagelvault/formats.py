@@ -351,6 +351,38 @@ def _video_preference(video: VideoFormat) -> tuple[int, int, float, int, float]:
     )
 
 
+def alternative_video_formats(info: dict[str, Any], chosen: VideoFormat) -> list[VideoFormat]:
+    """Same codec/resolution/audio-ness alternatives to `chosen`, best first.
+
+    Used when downloading the chosen format fails (e.g. a format-specific
+    HTTP 403): a same-codec sibling keeps the rendition's codec and
+    dimensions truthful in the bundle metadata.
+    """
+    alternatives = [
+        video
+        for video in _video_formats(info.get("formats") or [])
+        if video.format_id != chosen.format_id
+        and video.codec == chosen.codec
+        and video.quality_height == chosen.quality_height
+        and video.width == chosen.width
+        and video.height == chosen.height
+        and video.has_audio == chosen.has_audio
+    ]
+    alternatives.sort(key=_video_preference, reverse=True)
+    return alternatives
+
+
+def alternative_audio_formats(info: dict[str, Any], chosen: AudioFormat) -> list[AudioFormat]:
+    """Same-codec audio alternatives to `chosen`, best first."""
+    alternatives = [
+        audio
+        for audio in _audio_formats(info.get("formats") or [], str(info.get("language") or ""))
+        if audio.format_id != chosen.format_id and audio.codec == chosen.codec and not audio.is_drc
+    ]
+    alternatives.sort(key=lambda audio: audio.quality_key, reverse=True)
+    return alternatives
+
+
 def _video_formats(raw_formats: list[Any]) -> list[VideoFormat]:
     result: list[VideoFormat] = []
     for raw in raw_formats:

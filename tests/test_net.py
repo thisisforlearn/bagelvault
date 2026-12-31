@@ -25,6 +25,30 @@ def _fake_socket(reachable: set[str]):
     return create_connection
 
 
+def test_progress_tty_newline_only_on_completion_transition(monkeypatch) -> None:
+    class FakeTty:
+        def __init__(self):
+            self.text = ""
+
+        def isatty(self):
+            return True
+
+        def write(self, data):
+            self.text += data
+
+        def flush(self):
+            pass
+
+    tty = FakeTty()
+    monkeypatch.setattr(net.sys, "stderr", tty)
+    net.progress("unique-label-tty", 50, 100)
+    net.progress("unique-label-tty", 100, 100)
+    net.progress("unique-label-tty", 100, 100)
+    net.progress("unique-label-tty", 100, 100)
+    assert tty.text.count("\n") == 1  # yt-dlp repeats PB 100% per fragment
+    assert tty.text.count("100.0%") == 3  # bar redraws, but only one newline
+
+
 def test_is_online_needs_quorum(monkeypatch) -> None:
     monkeypatch.setattr(net.socket, "create_connection", _fake_socket({"www.google.com"}))
     assert net.is_online() is False

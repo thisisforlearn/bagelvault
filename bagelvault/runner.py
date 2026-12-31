@@ -133,7 +133,10 @@ class RunLock:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             handle.close()
-            raise LockError(f"Another archiver process is running ({self.path})") from None
+            raise LockError(
+                f"Another archiver process is running ({self.path}) — "
+                "stop it first (Ctrl+C in its window, or `pause`), then retry"
+            ) from None
         handle.seek(0)
         handle.truncate()
         json.dump({"pid": os.getpid(), "started_at": utc_iso()}, handle)

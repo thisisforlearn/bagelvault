@@ -229,6 +229,32 @@ def test_download_format_cleans_corrupt_part_and_retries(tmp_path, logger, monke
     assert not stray.exists()  # corrupt sidecar removed before the retry
 
 
+def test_download_format_403_retried_with_fresh_url(tmp_path, logger, monkeypatch) -> None:
+    import subprocess
+
+    config = load_config(ROOT / "config.toml")
+    config = replace(config, work_dir=(tmp_path / "work").resolve())
+    client = YtDlpClient(config, logger)
+    client._forbidden_videos.add("OtherVideo1")  # would corroborate on next 403
+    calls: list[list[str]] = []
+
+    def _fake_run(args, label):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                args, 1, "", "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+            )
+        output = Path(args[args.index("-o") + 1])
+        output.write_bytes(b"fake-media")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(client, "_run_with_progress", _fake_run)
+    got = client.download_format("AbC_-123xyZ", "243", tmp_path / "video-243.webm")
+    assert got.exists()
+    assert len(calls) == 2
+    assert client._forbidden_videos == set()  # success resets corroboration
+
+
 def test_fetch_escalates_to_cookies_and_retries(tmp_path, logger, monkeypatch) -> None:
     import json
     import subprocess

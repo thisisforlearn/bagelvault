@@ -154,22 +154,26 @@ def progress(
     if total <= 0:
         return
     fraction = min(max(done / total, 0.0), 1.0)
+    previous = _last_progress_fraction.get(label, 0.0)
     stream = sys.stderr
     if stream is not None and stream.isatty():
         try:
             bar = ("#" * int(fraction * 30)).ljust(30, "-")
             stream.write(f"\r{label[:24]:24s} [{bar}] {fraction:6.1%}")
-            if fraction >= 1:
+            # yt-dlp emits a 100% PB line per fragment: newline only on the
+            # transition to complete, not on every repeated 100% line.
+            if fraction >= 1 and previous < 1:
                 stream.write("\n")
+            _last_progress_fraction[label] = fraction
             stream.flush()
         except OSError:
             pass  # a closed console must never abort a long download
         return
     if logger is not None:
         now = time.monotonic()
-        completed_now = fraction >= 1 and _last_progress_fraction.get(label, 0.0) < 1
+        completed_now = fraction >= 1 and previous < 1
         _last_progress_fraction[label] = fraction
-        if completed_now or now - _last_progress_log.get(label, 0.0) >= 60:
+        if completed_now or (fraction < 1 and now - _last_progress_log.get(label, 0.0) >= 60):
             if len(_last_progress_log) > 1000:
                 _last_progress_log.clear()
                 _last_progress_fraction.clear()

@@ -12,8 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
-from .errors import MediaError
-from .formats import ArchivePlan, AudioFormat, RenditionPlan, VideoFormat
+from .errors import DownloadError, MediaError, YouTubeBlockedError
+from .formats import (
+    ArchivePlan,
+    AudioFormat,
+    RenditionPlan,
+    VideoFormat,
+    alternative_audio_formats,
+    alternative_video_formats,
+)
 from .media import (
     mux_rendition,
     probe_media,
@@ -160,12 +167,22 @@ class BundleBuilder:
 
         for rendition in entries:
             video_source = self._ensure_video_source(
-                video_id, rendition.video, source_dir, source_map, _duration_float(info)
+                video_id,
+                rendition.video,
+                source_dir,
+                source_map,
+                _duration_float(info),
+                alternatives=alternative_video_formats(info, rendition.video),
             )
             audio_source: Path | None = None
             if rendition.audio is not None:
                 audio_source = self._ensure_audio_source(
-                    video_id, rendition.audio, source_dir, audio_map, _duration_float(info)
+                    video_id,
+                    rendition.audio,
+                    source_dir,
+                    audio_map,
+                    _duration_float(info),
+                    alternatives=alternative_audio_formats(info, rendition.audio),
                 )
             output = bundle_dir / rendition.filename
             if output.exists():
@@ -330,43 +347,74 @@ class BundleBuilder:
         source_dir: Path,
         source_map: dict[str, Path],
         expected_duration: float | None,
+        alternatives: tuple[VideoFormat, ...] | list[VideoFormat] = (),
     ) -> Path:
         existing = source_map.get(video.format_id)
         if existing:
             return existing
-        safe_id = _safe_component(video.format_id, "format_id")
-        safe_ext = _safe_component(video.ext, "ext", r"[a-z0-9]{1,8}")
-        path = source_dir / f"video-{safe_id}.{safe_ext}"
-        if path.exists():
-            try:
-                probe = probe_media(path)
-                if _video_matches(probe, video, path, expected_duration):
-                    source_map[video.format_id] = path
-                    return path
-            except MediaError:
-                pass
-            self.logger.warning("Quarantining invalid partial source %s", path.name)
-            _quarantine(path)
-        check_free_space(self.config.downloads_dir, self.config.min_free_gb)
-        self._require_space(video.filesize or 0)
-        downloaded = self.youtube.download_format(
-            video_id,
-            video.format_id,
-            path,
-            expected_ext=video.ext,
-        )
-        probe = probe_media(downloaded)
-        if not _video_matches(probe, video, downloaded, expected_duration):
-            # Identical arguments would deterministically fail again; fail
-            # loudly instead of re-downloading into the same mismatch.
-            raise MediaError(
-                f"Downloaded source {downloaded.name} does not match the selected "
-                f"{video.width}x{video.height} {video.codec} stream "
-                f"(got {probe.width}x{probe.height} {probe.video_codec}, "
-                f"duration={probe.duration}, expected_duration={expected_duration})"
+        # Chosen format first, then same-codec/resolution fallbacks: a
+        # format-specific download failure (e.g. HTTP 403 on one format
+        # ID) must not fail the whole video when a sibling stream works.
+        last_error: Exception | None = None
+        for fmt in [video, *alternatives]:
+            path = source_dir / (
+                f"video-{_safe_component(fmt.format_id, 'format_id')}."
+                f"{_safe_component(fmt.ext, 'ext', r'[a-z0-9]{1,8}')}"
             )
-        source_map[video.format_id] = downloaded
-        return downloaded
+            if path.exists():
+                try:
+                    probe = probe_media(path)
+                    if _video_matches(probe, fmt, path, expected_duration):
+                        source_map[video.format_id] = path
+                        source_map[fmt.format_id] = path
+                        return path
+                except MediaError:
+                    pass
+                self.logger.warning("Quarantining invalid partial source %s", path.name)
+                _quarantine(path)
+            check_free_space(self.config.downloads_dir, self.config.min_free_gb)
+            self._require_space(fmt.filesize or 0)
+            try:
+                downloaded = self.youtube.download_format(
+                    video_id,
+                    fmt.format_id,
+                    path,
+                    expected_ext=fmt.ext,
+                )
+                probe = probe_media(downloaded)
+                if not _video_matches(probe, fmt, downloaded, expected_duration):
+                    raise MediaError(
+                        f"Downloaded source {downloaded.name} does not match the selected "
+                        f"{fmt.width}x{fmt.height} {fmt.codec} stream "
+                        f"(got {probe.width}x{probe.height} {probe.video_codec}, "
+                        f"duration={probe.duration}, expected_duration={expected_duration})"
+                    )
+            except YouTubeBlockedError:
+                raise  # session-wide: fallbacks would fail the same way
+            except (DownloadError, MediaError) as exc:
+                last_error = exc
+                if fmt is not video:
+                    self.logger.warning(
+                        "Alternative format %s for %s also failed: %s",
+                        fmt.format_id,
+                        video_id,
+                        exc,
+                    )
+                continue
+            if fmt.format_id != video.format_id:
+                self.logger.warning(
+                    "Using alternative format %s for %s %s instead of %s",
+                    fmt.format_id,
+                    video_id,
+                    fmt.codec,
+                    video.format_id,
+                )
+            source_map[video.format_id] = downloaded
+            source_map[fmt.format_id] = downloaded
+            return downloaded
+        raise MediaError(
+            f"No usable video source for {video_id} format {video.format_id}: {last_error}"
+        )
 
     def _ensure_audio_source(
         self,
@@ -375,39 +423,61 @@ class BundleBuilder:
         source_dir: Path,
         audio_map: dict[str, Path],
         expected_duration: float | None,
+        alternatives: tuple[AudioFormat, ...] | list[AudioFormat] = (),
     ) -> Path:
         existing = audio_map.get(audio.format_id)
         if existing:
             return existing
-        safe_id = _safe_component(audio.format_id, "format_id")
-        safe_ext = _safe_component(audio.ext, "ext", r"[a-z0-9]{1,8}")
-        path = source_dir / f"audio-{safe_id}.{safe_ext}"
-        if path.exists():
-            try:
-                probe = probe_media(path, require_video=False)
-                if _audio_matches(probe, audio, expected_duration):
-                    audio_map[audio.format_id] = path
-                    return path
-            except MediaError:
-                pass
-            self.logger.warning("Quarantining invalid partial audio %s", path.name)
-            _quarantine(path)
-        check_free_space(self.config.downloads_dir, self.config.min_free_gb)
-        downloaded = self.youtube.download_format(
-            video_id,
-            audio.format_id,
-            path,
-            expected_ext=audio.ext,
-        )
-        probe = probe_media(downloaded, require_video=False)
-        if not _audio_matches(probe, audio, expected_duration):
-            raise MediaError(
-                f"Downloaded audio {downloaded.name} does not match the selected stream "
-                f"(codec={probe.audio_codec}, has_audio={probe.has_audio}, "
-                f"duration={probe.duration}, expected_duration={expected_duration})"
+        last_error: Exception | None = None
+        for fmt in [audio, *alternatives]:
+            path = source_dir / (
+                f"audio-{_safe_component(fmt.format_id, 'format_id')}."
+                f"{_safe_component(fmt.ext, 'ext', r'[a-z0-9]{1,8}')}"
             )
-        audio_map[audio.format_id] = downloaded
-        return downloaded
+            if path.exists():
+                try:
+                    probe = probe_media(path, require_video=False)
+                    if _audio_matches(probe, fmt, expected_duration):
+                        audio_map[audio.format_id] = path
+                        audio_map[fmt.format_id] = path
+                        return path
+                except MediaError:
+                    pass
+                self.logger.warning("Quarantining invalid partial audio %s", path.name)
+                _quarantine(path)
+            check_free_space(self.config.downloads_dir, self.config.min_free_gb)
+            try:
+                downloaded = self.youtube.download_format(
+                    video_id,
+                    fmt.format_id,
+                    path,
+                    expected_ext=fmt.ext,
+                )
+                probe = probe_media(downloaded, require_video=False)
+                if not _audio_matches(probe, fmt, expected_duration):
+                    raise MediaError(
+                        f"Downloaded audio {downloaded.name} does not match the selected stream "
+                        f"(codec={probe.audio_codec}, has_audio={probe.has_audio}, "
+                        f"duration={probe.duration}, expected_duration={expected_duration})"
+                    )
+            except YouTubeBlockedError:
+                raise
+            except (DownloadError, MediaError) as exc:
+                last_error = exc
+                continue
+            if fmt.format_id != audio.format_id:
+                self.logger.warning(
+                    "Using alternative audio format %s for %s instead of %s",
+                    fmt.format_id,
+                    video_id,
+                    audio.format_id,
+                )
+            audio_map[audio.format_id] = downloaded
+            audio_map[fmt.format_id] = downloaded
+            return downloaded
+        raise MediaError(
+            f"No usable audio source for {video_id} format {audio.format_id}: {last_error}"
+        )
 
     def _copy_auxiliary_atomic(self, source: Path, target: Path) -> Path:
         temp = target.with_name(target.name + ".tmpcopy")

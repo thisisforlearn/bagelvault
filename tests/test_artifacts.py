@@ -125,6 +125,40 @@ def test_builds_resumable_bundle_and_manifest(
     assert second.total_size == bundle.total_size
 
 
+def test_video_source_falls_back_to_same_codec_alternative(
+    app_config, source_media, tmp_path, logger, ffmpeg_available
+) -> None:
+    from dataclasses import replace
+
+    from bagelvault.errors import DownloadError
+
+    video_path, _audio = source_media
+
+    class FlakyYoutube:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def download_format(self, video_id, format_id, output_path, *, expected_ext=None):
+            self.calls.append(format_id)
+            if format_id == "v":
+                raise DownloadError("HTTP Error 403: Forbidden")
+            shutil.copy2(video_path, output_path)
+            return output_path
+
+    plan = make_plan({})
+    chosen = replace(plan.renditions[0].video, filesize=None)
+    alternative = replace(chosen, format_id="v-alt")
+    youtube = FlakyYoutube()
+    builder = BundleBuilder(app_config, youtube, logger)
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    result = builder._ensure_video_source(
+        "AbC_-123xyZ", chosen, source_dir, {}, 2.0, alternatives=[alternative]
+    )
+    assert youtube.calls == ["v", "v-alt"]
+    assert result.name == "video-v-alt.mp4"
+
+
 def test_remove_video_workdir_rejects_escape(app_config) -> None:
     with pytest.raises(MediaError):
         remove_video_workdir(app_config, "../escape")
