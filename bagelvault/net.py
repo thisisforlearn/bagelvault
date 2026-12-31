@@ -38,6 +38,13 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _last_progress_log: dict[str, float] = {}
 _last_progress_fraction: dict[str, float] = {}
+_console_suppressed = False
+
+
+def set_console_suppressed(suppressed: bool) -> None:
+    """Silence TTY progress writes while a dashboard owns the terminal."""
+    global _console_suppressed
+    _console_suppressed = suppressed
 
 
 def _reachable(host: str, port: int, timeout: float) -> bool:
@@ -155,6 +162,9 @@ def progress(
         return
     fraction = min(max(done / total, 0.0), 1.0)
     previous = _last_progress_fraction.get(label, 0.0)
+    if _console_suppressed:
+        _last_progress_fraction[label] = fraction
+        return
     stream = sys.stderr
     if stream is not None and stream.isatty():
         try:

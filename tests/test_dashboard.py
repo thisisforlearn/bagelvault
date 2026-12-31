@@ -24,6 +24,24 @@ def test_tracker_events_and_idempotent_done() -> None:
     assert tracker.sent_bytes() == 100  # only file_sent counts toward rate
 
 
+def test_done_phase_credits_registered_files() -> None:
+    tracker = UploadProgress()
+    tracker.register_files("AbC_-123xyZ", {"a.mp4": 100, "b.mp4": 300})
+    tracker.set_phase("AbC_-123xyZ", "done")  # already-complete remotely: no file events
+    (item,) = tracker.snapshot()
+    assert item.done_count == 2
+    assert item.done_bytes == 400
+
+
+def test_landed_file_counts_toward_throughput_once() -> None:
+    tracker = UploadProgress()
+    tracker.register_files("AbC_-123xyZ", {"a.mp4": 100, "b.mp4": 50})
+    tracker.on_event("file_done", "AbC_-123xyZ", "a.mp4", 100)  # landed, never sent
+    tracker.on_event("file_sent", "AbC_-123xyZ", "b.mp4", 50)
+    tracker.on_event("file_done", "AbC_-123xyZ", "b.mp4", 50)  # sent then done: no double
+    assert tracker.sent_bytes() == 150
+
+
 def test_format_dashboard_lines() -> None:
     tracker = UploadProgress()
     tracker.register("AbC_-123xyZ")
@@ -38,6 +56,7 @@ def test_format_dashboard_lines() -> None:
     assert "25%" in lines[1]
     assert "concurrency 5" in lines[0]
     assert all(len(line) <= 200 for line in lines)
+    assert len(lines) == 10  # fixed height for stable cursor math
 
 
 def test_dashboard_context_logs_final_summary(caplog) -> None:

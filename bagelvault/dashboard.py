@@ -31,6 +31,7 @@ class _ItemProgress:
     total_bytes: int = 0
     done_files: set[str] = field(default_factory=set)
     current_files: set[str] = field(default_factory=set)
+    sent_files: set[str] = field(default_factory=set)
 
     @property
     def done_bytes(self) -> int:
@@ -77,9 +78,24 @@ class UploadProgress:
             if total_bytes:
                 item.total_bytes = total_bytes
 
+    def register_files(self, video_id: str, sizes: dict[str, int]) -> None:
+        with self._lock:
+            item = self._item(video_id)
+            item._sizes.update(sizes)
+            if sizes:
+                item.total_files = len(sizes)
+                item.total_bytes = sum(sizes.values())
+
     def set_phase(self, video_id: str, phase: str) -> None:
         with self._lock:
-            self._item(video_id).phase = phase
+            item = self._item(video_id)
+            item.phase = phase
+            if phase == "done":
+                # Items that were already complete remotely fire no file
+                # events; credit every registered file so bars/percent
+                # reflect reality instead of showing 0%.
+                item.done_files.update(item._sizes)
+                item.current_files.clear()
 
     def on_event(self, event: str, video_id: str, filename: str, size: int) -> None:
         with self._lock:
@@ -91,9 +107,13 @@ class UploadProgress:
                 if item.phase in ("queued", "building"):
                     item.phase = "uploading"
             elif event == "file_sent":
-                self._sent_bytes += size
+                if filename not in item.sent_files:
+                    item.sent_files.add(filename)
+                    self._sent_bytes += size
             elif event == "file_done" and filename:
                 item.current_files.discard(filename)
+                if filename not in item.sent_files and filename not in item.done_files:
+                    self._sent_bytes += size  # landed/previous-pass files: completed work
                 item.done_files.add(filename)
             elif event == "verifying":
                 item.phase = "verifying"
@@ -159,7 +179,11 @@ def format_dashboard(
     lines.append(
         f"  queued {queued} · awaiting verify {parked} · failed/blocked {failed}".strip()[:width]
     )
-    return lines
+    # Fixed height (header + 8 item slots + footer) keeps ANSI cursor
+    # math stable as items start/finish.
+    while len(lines) < 10:
+        lines.append("")
+    return lines[:10]
 
 
 class _Renderer(threading.Thread):
@@ -239,9 +263,29 @@ def upload_dashboard(
 ) -> Generator[UploadProgress, None, None]:
     stream = sys.stderr
     tty = bool(stream is not None and stream.isatty())
+    restored: list[tuple[logging.Handler, int]] = []
+    if tty:
+        # The dashboard owns the terminal: silence console log handlers
+        # (file logging continues) and legacy progress writes, otherwise
+        # interleaved lines desync the cursor-up redraw into garble.
+        for handler in logging.getLogger("bagelvault").handlers:
+            if isinstance(handler, logging.StreamHandler) and not isinstance(
+                handler, logging.FileHandler
+            ):
+                restored.append((handler, handler.level))
+                handler.setLevel(logging.CRITICAL)
+        from . import net
+
+        net.set_console_suppressed(True)
     renderer = _Renderer(tracker, logger, concurrency_fn, tty)
     renderer.start()
     try:
         yield tracker
     finally:
         renderer.stop()
+        if tty:
+            from . import net
+
+            net.set_console_suppressed(False)
+            for handler, level in restored:
+                handler.setLevel(level)

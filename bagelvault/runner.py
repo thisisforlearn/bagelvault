@@ -1195,7 +1195,10 @@ class ArchiverRunner:
             )
             item_id = identifier
             if self._progress is not None:
-                self._progress.register_totals(video_id, len(bundle.artifacts), bundle.total_size)
+                self._progress.register_files(
+                    video_id,
+                    {a.remote_name: a.size for a in bundle.artifacts},
+                )
                 self._track_phase(video_id, "uploading")
             if hf_client is not None:
                 # Hugging Face first: if it fails, the local bundle and the
