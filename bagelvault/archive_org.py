@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -154,6 +155,19 @@ class ArchiveOrgClient:
         self.progress_bars = True
         self._upload_gate = threading.Condition()
         self._upload_inflight = 0
+        # Optional dashboard hook: fn(event, video_id, filename, size).
+        self.file_progress_hook: Callable[[str, str, str, int], None] | None = None
+
+    def _hook(self, event: str, bundle, artifact) -> None:
+        if self.file_progress_hook is None:
+            return
+        with contextlib.suppress(Exception):  # progress must never break an upload
+            self.file_progress_hook(
+                event,
+                bundle.video_id,
+                artifact.remote_name if artifact is not None else "",
+                artifact.size if artifact is not None else 0,
+            )
 
     def _redact(self, value: object) -> str:
         return redact(str(value), [self.credentials.access_key, self.credentials.secret_key])
@@ -279,6 +293,7 @@ class ArchiveOrgClient:
         # to the next item instead of blocking on indexing. Verification
         # finishes later via finish_prepared_bundle — no files re-sent.
         grace = min(60, max(self.config.verify_poll_seconds, 1))
+        self._hook("verifying", bundle, None)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=grace)
         self._verify_or_pending(item, bundle)
         return self._finalize_bundle(item, bundle, upload_metadata, remote_files, uploaded_files)
@@ -303,6 +318,7 @@ class ArchiveOrgClient:
         self._assert_owned_item(item, bundle)
         upload_metadata = _clean_metadata({**metadata, "archive_status": "uploading"})
         wait_timeout = max(self.config.verify_timeout_seconds, 600)
+        self._hook("verifying", bundle, None)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=wait_timeout)
         self._verify_remote_checksums(
             item, bundle
@@ -490,11 +506,13 @@ class ArchiveOrgClient:
         overload raises ArchiveOverloadedError for the runner's backoff,
         whose resume pass then skips everything already remote.
         """
+        self._hook("file_start", bundle, artifact)
         # Listing lag: a file uploaded by a previous attempt may only
         # become visible some minutes later (S3 commit backlog). Re-check
         # right before sending each file, not just at bundle start.
         if self._remote_landed(bundle, artifact):
             self.logger.info("File %s already remote; skipping upload", artifact.remote_name)
+            self._hook("file_done", bundle, artifact)
             return 1
         for attempt in range(2):
             responses: list[Any] = []
@@ -524,12 +542,15 @@ class ArchiveOrgClient:
             if error is None and any(
                 getattr(response, "status_code", 200) in (200, 201) for response in responses
             ):
+                self._hook("file_sent", bundle, artifact)
+                self._hook("file_done", bundle, artifact)
                 return 1
             if self._remote_landed(bundle, artifact):
                 self.logger.info(
                     "File %s already remote despite the upload error; not re-uploading it",
                     artifact.remote_name,
                 )
+                self._hook("file_done", bundle, artifact)
                 return 1
             overloaded = (error is not None and is_archive_overloaded(error)) or any(
                 getattr(response, "status_code", None) in (429, 503) for response in responses

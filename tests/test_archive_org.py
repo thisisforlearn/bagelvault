@@ -72,6 +72,20 @@ def test_congestion_detection() -> None:
     assert not _is_congested(1200, 1 * mib)  # small files ignored (startup noise)
 
 
+def test_file_progress_hook_events(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    events: list[tuple] = []
+    client = ArchiveOrgClient(app_config, ArchiveCredentials("access123", "secret123"), logger)
+    client.file_progress_hook = lambda *a: events.append(a)
+    client._get_item = lambda *a, **k: SimpleNamespace(exists=False)
+    fake = FakeUploadItem(bundle.identifier)
+    assert client._upload_one_file(fake, bundle, bundle.artifacts[0], {}) == 1
+    kinds = [e[0] for e in events]
+    assert kinds[0] == "file_start"
+    assert "file_sent" in kinds and "file_done" in kinds
+    assert all(e[1] == bundle.video_id for e in events)
+
+
 def test_parallel_mode_disables_library_progress_bars(app_config, logger, tmp_path) -> None:
     bundle = _bundle_for(tmp_path)
     captured: dict = {}
