@@ -72,6 +72,30 @@ def test_congestion_detection() -> None:
     assert not _is_congested(1200, 1 * mib)  # small files ignored (startup noise)
 
 
+def test_journal_skips_resend_and_forgets(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    artifact = bundle.artifacts[0]
+    client = ArchiveOrgClient(app_config, ArchiveCredentials("access123", "secret123"), logger)
+    client.journal_dir = tmp_path / "journal"
+    client._get_item = lambda *a, **k: SimpleNamespace(exists=False)
+    client._journal_record(bundle, artifact)
+    assert client._journal_sent(bundle.video_id, artifact)
+
+    class ExplodingItem:
+        def upload(self, *a, **k):
+            raise AssertionError("must not re-send a journaled file")
+
+    # Journal hit returns before any upload call.
+    assert client._upload_one_file(ExplodingItem(), bundle, artifact, {}) == 1
+    # Wrong sha in journal does not skip.
+    other = SimpleNamespace(
+        remote_name=artifact.remote_name, sha256="0" * 64, size=artifact.size, path=artifact.path
+    )
+    assert not client._journal_sent(bundle.video_id, other)
+    client.forget_journal(bundle.video_id)
+    assert not client._journal_sent(bundle.video_id, artifact)
+
+
 def test_file_progress_hook_events(app_config, logger, tmp_path) -> None:
     bundle = _bundle_for(tmp_path)
     events: list[tuple] = []
@@ -219,6 +243,11 @@ def test_archive_overloaded_detection() -> None:
         "MaxRetryError(\"HTTPSConnectionPool(host='s3.us.archive.org'): Max retries "
         "exceeded with url: /item/video.mp4 (Caused by SSLError(SSLEOFError(8, "
         "'EOF occurred in violation of protocol (_ssl.c:2427)')))\")"
+    )
+    assert is_archive_overloaded("Read timed out. (read timeout=1800)")
+    assert is_archive_overloaded("502 Bad Gateway from s3")
+    assert is_archive_overloaded(
+        "Failed to get necessary short term bucket lock for theplainbagel-x, please try again"
     )
     assert not is_archive_overloaded("HTTP Error 404: Not Found")
     assert not is_archive_overloaded("authentication failed")

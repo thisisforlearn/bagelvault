@@ -7,12 +7,14 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -28,7 +30,7 @@ from .errors import (
     UploadVerificationError,
 )
 from .logging_utils import redact
-from .utils import human_bytes, md5_file, utc_iso
+from .utils import atomic_write_text, human_bytes, md5_file, utc_iso
 
 SCRIPT_URL = "https://archive.org/download/{identifier}/{name}"
 METADATA_URL = "https://archive.org/metadata/{identifier}"
@@ -52,6 +54,12 @@ OVERLOAD_MARKERS = (
     "remote disconnected",
     "connection aborted",
     "short term bucket lock",
+    "read timed out",
+    "connectionerror",
+    "temporarily unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "internal error. please try again",
 )
 
 ARCHIVE_OVERLOADED_HELP = (
@@ -157,6 +165,55 @@ class ArchiveOrgClient:
         self._upload_inflight = 0
         # Optional dashboard hook: fn(event, video_id, filename, size).
         self.file_progress_hook: Callable[[str, str, str, int], None] | None = None
+        # Persistent sent-files journal (set by the runner): survives
+        # restarts, so resume never re-sends a file the server accepted
+        # merely because its listing still lags.
+        self.journal_dir: Path | None = None
+        self._journal_lock = threading.Lock()
+
+    def _journal_path(self, video_id: str) -> Path | None:
+        if self.journal_dir is None or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
+            return None
+        return self.journal_dir / f"{video_id}.json"
+
+    def _journal_sent(self, video_id: str, artifact) -> bool:
+        path = self._journal_path(video_id)
+        if path is None:
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        files = data.get("files") if isinstance(data, dict) else None
+        return isinstance(files, dict) and files.get(artifact.remote_name) == artifact.sha256
+
+    def _journal_record(self, bundle, artifact) -> None:
+        path = self._journal_path(bundle.video_id)
+        if path is None:
+            return
+        with self._journal_lock:
+            files: dict[str, str] = {}
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and isinstance(existing.get("files"), dict):
+                    files = {str(k): str(v) for k, v in existing["files"].items()}
+            except (OSError, ValueError):
+                pass
+            files[artifact.remote_name] = artifact.sha256
+            with contextlib.suppress(OSError):
+                atomic_write_text(
+                    path,
+                    json.dumps(
+                        {"video_id": bundle.video_id, "files": files},
+                        sort_keys=True,
+                    ),
+                )
+
+    def forget_journal(self, video_id: str) -> None:
+        path = self._journal_path(video_id)
+        if path is not None:
+            with self._journal_lock, contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
 
     def _hook(self, event: str, bundle, artifact) -> None:
         if self.file_progress_hook is None:
@@ -507,11 +564,19 @@ class ArchiveOrgClient:
         whose resume pass then skips everything already remote.
         """
         self._hook("file_start", bundle, artifact)
+        if self._journal_sent(bundle.video_id, artifact):
+            self.logger.info(
+                "File %s recorded as sent in a previous pass; skipping re-send",
+                artifact.remote_name,
+            )
+            self._hook("file_done", bundle, artifact)
+            return 1
         # Listing lag: a file uploaded by a previous attempt may only
         # become visible some minutes later (S3 commit backlog). Re-check
         # right before sending each file, not just at bundle start.
         if self._remote_landed(bundle, artifact):
             self.logger.info("File %s already remote; skipping upload", artifact.remote_name)
+            self._journal_record(bundle, artifact)
             self._hook("file_done", bundle, artifact)
             return 1
         for attempt in range(2):
@@ -542,6 +607,7 @@ class ArchiveOrgClient:
             if error is None and any(
                 getattr(response, "status_code", 200) in (200, 201) for response in responses
             ):
+                self._journal_record(bundle, artifact)
                 self._hook("file_sent", bundle, artifact)
                 self._hook("file_done", bundle, artifact)
                 return 1
@@ -550,6 +616,7 @@ class ArchiveOrgClient:
                     "File %s already remote despite the upload error; not re-uploading it",
                     artifact.remote_name,
                 )
+                self._journal_record(bundle, artifact)
                 self._hook("file_done", bundle, artifact)
                 return 1
             overloaded = (error is not None and is_archive_overloaded(error)) or any(

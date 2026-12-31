@@ -42,6 +42,16 @@ def test_landed_file_counts_toward_throughput_once() -> None:
     assert tracker.sent_bytes() == 150
 
 
+def test_download_progress_in_dashboard() -> None:
+    tracker = UploadProgress()
+    tracker.register("AbC_-123xyZ")
+    tracker.download_progress("AbC_-123xyZ", "video-720p.mp4", 62.0)
+    (item,) = tracker.snapshot()
+    assert item.phase == "downloading"
+    lines = format_dashboard(tracker.snapshot(), rate_mib_s=0.0, concurrency=1, width=200)
+    assert any("downloading video-720p.mp4" in line and "62%" in line for line in lines)
+
+
 def test_format_dashboard_lines() -> None:
     tracker = UploadProgress()
     tracker.register("AbC_-123xyZ")

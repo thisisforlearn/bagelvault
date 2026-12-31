@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import logging
@@ -123,6 +124,9 @@ class YtDlpClient:
         self.logger = logger
         self.command = self._find_command()
         self._http_lock = threading.Lock()  # requests.Session is not thread-safe
+        self._dl_local = threading.local()
+        # Optional download progress hook: fn(video_id, filename, pct).
+        self.download_progress_hook = None
         self.http = requests.Session()
         self.http.headers.update(
             {
@@ -357,6 +361,7 @@ class YtDlpClient:
             ]
 
         self.logger.info("Downloading %s format %s to %s", video_id, format_id, output_path.name)
+        self._dl_local.context = (video_id, output_path.name)
         part_cleaned = False
         forbidden_retried = False
         for _attempt in range(4):
@@ -748,7 +753,12 @@ class YtDlpClient:
                         break
                     match = re.match(r"PB\s+([\d.]+)%", line)
                     if match:
-                        progress(label, float(match.group(1)), 100, self.logger)
+                        pct = float(match.group(1))
+                        progress(label, pct, 100, self.logger)
+                        context = getattr(self._dl_local, "context", None)
+                        if self.download_progress_hook is not None and context is not None:
+                            with contextlib.suppress(Exception):
+                                self.download_progress_hook(context[0], context[1], pct)
                 process.wait()
             except BaseException:
                 process.kill()

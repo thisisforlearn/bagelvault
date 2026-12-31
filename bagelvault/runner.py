@@ -225,6 +225,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        client.journal_dir = self.config.state_dir / "upload-journal"
         client.progress_bars = self.config.upload_max_concurrency <= 1
         hf_client = self._make_hf_client()
         keep_awake()
@@ -293,6 +294,7 @@ class ArchiverRunner:
             self._progress = tracker
             client.file_progress_hook = tracker.on_event
             client.progress_bars = False
+            self.youtube.download_progress_hook = tracker.download_progress
             dashboard_stack = ExitStack()
             dashboard_stack.enter_context(
                 upload_dashboard(tracker, self.logger, lambda: client._upload_limiter.current())
@@ -340,6 +342,7 @@ class ArchiverRunner:
                     break
             dashboard_stack.close()
             self._progress = None
+            self.youtube.download_progress_hook = None
             self._save_discovery_report(store, report)
             counts = store.counts()
             store.checkpoint()
@@ -441,6 +444,7 @@ class ArchiverRunner:
         credentials = load_credentials(required=True)
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
+        client.journal_dir = self.config.state_dir / "upload-journal"
         hf_client = self._make_hf_client()
         keep_awake()
         report = RunReport()
@@ -817,6 +821,12 @@ class ArchiverRunner:
                     report.paused = True
                 return
 
+    @staticmethod
+    def _forget_journal(client, video_id: str) -> None:
+        forget = getattr(client, "forget_journal", None)
+        if callable(forget):
+            forget(video_id)
+
     def _track_phase(self, video_id: str, phase: str) -> None:
         if self._progress is not None:
             self._progress.set_phase(video_id, phase)
@@ -1147,6 +1157,7 @@ class ArchiverRunner:
         if remote.complete:
             self.logger.info("Remote archive already complete: %s", remote.item_url)
             store.mark_complete(video_id, identifier)
+            self._forget_journal(client, video_id)
             self._track_phase(video_id, "done")
             report.skipped += 1
             self._cleanup(video_id)
@@ -1272,6 +1283,7 @@ class ArchiverRunner:
             else:
                 result = client.archive_bundle(bundle, metadata, force=force)
             store.mark_complete(video_id, identifier)
+            self._forget_journal(client, video_id)
             self._track_phase(video_id, "done")
             report.completed += 1
             self.logger.info(

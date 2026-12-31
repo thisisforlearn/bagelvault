@@ -32,6 +32,8 @@ class _ItemProgress:
     done_files: set[str] = field(default_factory=set)
     current_files: set[str] = field(default_factory=set)
     sent_files: set[str] = field(default_factory=set)
+    download_pct: float = 0.0
+    download_file: str = ""
 
     @property
     def done_bytes(self) -> int:
@@ -49,6 +51,8 @@ class ItemSnapshot:
     done_count: int
     done_bytes: int
     current: tuple[str, ...]
+    download_pct: float = 0.0
+    download_file: str = ""
 
 
 class UploadProgress:
@@ -119,6 +123,14 @@ class UploadProgress:
                 item.phase = "verifying"
                 item.current_files.clear()
 
+    def download_progress(self, video_id: str, filename: str, pct: float) -> None:
+        with self._lock:
+            item = self._item(video_id)
+            item.download_file = filename
+            item.download_pct = max(0.0, min(100.0, pct))
+            if item.phase in ("queued", "building"):
+                item.phase = "downloading"
+
     def sent_bytes(self) -> int:
         with self._lock:
             return self._sent_bytes
@@ -134,6 +146,8 @@ class UploadProgress:
                     done_count=len(item.done_files),
                     done_bytes=item.done_bytes,
                     current=tuple(sorted(item.current_files)),
+                    download_pct=item.download_pct,
+                    download_file=item.download_file,
                 )
                 for item in self._items.values()
             ]
@@ -159,9 +173,20 @@ def format_dashboard(
         f"~{rate_mib_s:.1f} MiB/s  concurrency {concurrency}"
     )
     lines = [header[:width]]
-    active = [i for i in items if i.phase in ("uploading", "verifying", "building", "backoff")]
+    active = [
+        i
+        for i in items
+        if i.phase in ("uploading", "verifying", "building", "downloading", "backoff")
+    ]
     active.sort(key=lambda i: i.done_bytes / i.total_bytes if i.total_bytes else 0)
     for item in active[:8]:
+        if item.phase in ("building", "downloading") and item.download_file:
+            frac = item.download_pct / 100
+            filled = int(frac * 20)
+            bar = "█" * filled + "░" * (20 - filled)
+            line = f"  {item.video_id} [{bar}] {frac:5.0%} downloading {item.download_file[:28]}"
+            lines.append(line[:width])
+            continue
         frac = item.done_bytes / item.total_bytes if item.total_bytes else 0.0
         filled = int(frac * 20)
         bar = "█" * filled + "░" * (20 - filled)
