@@ -9,6 +9,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -60,6 +61,30 @@ ARCHIVE_OVERLOADED_HELP = (
 def is_archive_overloaded(text: object) -> bool:
     lowered = str(text).lower()
     return any(marker in lowered for marker in OVERLOAD_MARKERS)
+
+
+class AdaptiveLimiter:
+    """TCP-style AIMD concurrency window for parallel file uploads.
+
+    Starts cautious (2), grows additively toward the configured cap while
+    uploads succeed (quiet archive.org -> use the bandwidth), and halves
+    instantly on overload/transport failure (busy archive.org -> back
+    off). The floor is always 1: parallelism never drops to zero.
+    """
+
+    def __init__(self, max_concurrency: int, minimum: int = 1, initial: float = 2.0):
+        self._min = minimum
+        self._max = max(minimum, int(max_concurrency))
+        self._value = min(max(initial, float(minimum)), float(self._max))
+
+    def current(self) -> int:
+        return max(self._min, min(self._max, round(self._value)))
+
+    def on_success(self) -> None:
+        self._value = min(float(self._max), self._value + 1.0 / max(self._value, 1.0))
+
+    def on_overload(self) -> None:
+        self._value = max(float(self._min), self._value / 2)
 
 
 @dataclass(frozen=True)
@@ -219,8 +244,7 @@ class ArchiveOrgClient:
                 human_bytes(sum(artifact.size for artifact in pending)),
                 bundle.identifier,
             )
-            for artifact in pending:
-                uploaded_files += self._upload_one_file(item, bundle, artifact, upload_metadata)
+            uploaded_files = self._upload_pending_files(item, bundle, pending, upload_metadata)
         if pending and uploaded_files != len(pending):
             raise UploadError(
                 f"archive.org accepted only {uploaded_files}/{len(pending)} files "
@@ -258,7 +282,9 @@ class ArchiveOrgClient:
         upload_metadata = _clean_metadata({**metadata, "archive_status": "uploading"})
         wait_timeout = max(self.config.verify_timeout_seconds, 600)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=wait_timeout)
-        self._verify_or_pending(item, bundle)
+        self._verify_remote_checksums(
+            item, bundle
+        )  # strict: prepared pass must not loop on corruption
         if _metadata_first((item.metadata or {}).get("archive_status")) == "complete":
             return ArchiveResult(
                 identifier=bundle.identifier,
@@ -273,13 +299,26 @@ class ArchiveOrgClient:
             )
         return self._finalize_bundle(item, bundle, upload_metadata, remote_files, 0)
 
+    # Mismatch wordings that can mean "archive.org served the previous
+    # attempt's bytes while the fresh commit lags" rather than corruption.
+    # Only treated as pending right after a fresh upload (archive_bundle);
+    # the verify-only prepared pass verifies strictly, so genuine
+    # corruption still fails loudly there instead of looping forever.
+    _PENDING_VERIFY_MARKERS = (
+        "could not download remote",
+        "differs from the local file",
+        "hash mismatch",
+        "hash differs",
+        "remote md5 differs",
+    )
+
     def _verify_or_pending(self, item: Any, bundle: ArchiveBundle) -> None:
         try:
             self._verify_remote_checksums(item, bundle)
         except UploadVerificationError as exc:
-            if "Could not download remote" in str(exc):
+            if any(marker in str(exc).lower() for marker in self._PENDING_VERIFY_MARKERS):
                 raise RemoteIndexingPendingError(
-                    f"Checksum files not readable yet for {bundle.identifier}: {exc}"
+                    f"Remote verification not settled yet for {bundle.identifier}: {exc}"
                 ) from exc
             raise
 
@@ -330,6 +369,60 @@ class ArchiveOrgClient:
             manifest_sha256=(bundle.manifest_artifact.sha256 if bundle.manifest_artifact else None),
         )
 
+    def _upload_pending_files(self, item, bundle, pending, upload_metadata) -> int:
+        """Upload files in adaptive parallel waves (see AdaptiveLimiter).
+
+        A wave is at most the current window; overload/transport failure
+        in a wave cancels its unstarted files, halves the window, and
+        propagates — the runner's backoff + resume then skip whatever
+        already landed, so cancelled/failed files are simply re-tried
+        next pass without duplication.
+        """
+        limiter = AdaptiveLimiter(self.config.upload_max_concurrency)
+        done = 0
+        index = 0
+        while index < len(pending):
+            wave = pending[index : index + limiter.current()]
+            index += len(wave)
+            self.logger.debug(
+                "Upload wave for %s: %d file(s) at concurrency %d",
+                bundle.identifier,
+                len(wave),
+                limiter.current(),
+            )
+            first_error: Exception | None = None
+            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                futures = {
+                    pool.submit(
+                        self._upload_one_file, item, bundle, artifact, upload_metadata
+                    ): artifact
+                    for artifact in wave
+                }
+                for future in as_completed(futures):
+                    try:
+                        done += future.result()
+                    except ArchiveOverloadedError as exc:
+                        limiter.on_overload()
+                        if first_error is None:
+                            first_error = exc
+                        for other in futures:
+                            other.cancel()
+                    except UploadError as exc:
+                        if first_error is None:
+                            first_error = exc
+                        for other in futures:
+                            other.cancel()
+                    except Exception as exc:  # defensive: never lose a worker error
+                        if first_error is None:
+                            first_error = UploadError(self._redact(exc))
+                        for other in futures:
+                            other.cancel()
+                    else:
+                        limiter.on_success()
+            if first_error is not None:
+                raise first_error
+        return done
+
     def _upload_one_file(self, item, bundle, artifact, upload_metadata) -> int:
         """Upload one file with the library's blind retries OFF.
 
@@ -353,7 +446,7 @@ class ArchiveOrgClient:
             try:
                 uploaded = item.upload(
                     [str(artifact.path)],
-                    metadata=upload_metadata,
+                    metadata=dict(upload_metadata),  # per-call copy: waves run in threads
                     access_key=self.credentials.access_key,
                     secret_key=self.credentials.secret_key,
                     checksum=True,

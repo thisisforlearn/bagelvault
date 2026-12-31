@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from bagelvault.archive_org import (
+    AdaptiveLimiter,
     ArchiveOrgClient,
     _clean_metadata,
     _file_size,
@@ -45,6 +48,84 @@ class FakeItem:
     def modify_metadata(self, metadata, **kwargs):
         self.modified = metadata
         return None
+
+
+def test_adaptive_limiter_aimd() -> None:
+    limiter = AdaptiveLimiter(max_concurrency=8)
+    assert limiter.current() == 2  # cautious start
+    for _ in range(30):
+        limiter.on_success()
+    assert 4 <= limiter.current() <= 8  # ramped up under success
+    limiter.on_overload()
+    assert limiter.current() <= 4  # halved on overload
+    for _ in range(10):
+        limiter.on_overload()
+    assert limiter.current() == 1  # floor: never zero
+    assert AdaptiveLimiter(max_concurrency=1).current() == 1
+
+
+def test_parallel_waves_upload_concurrently(app_config, logger, tmp_path) -> None:
+    from dataclasses import replace
+
+    bundle = _bundle_for(tmp_path)
+    fake = SlowUploadItem(bundle.identifier)
+    client = ArchiveOrgClient(
+        replace(app_config, upload_max_concurrency=4),
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+    client._download_remote_file = lambda identifier, name, max_bytes: (
+        tmp_path / name
+    ).read_bytes()
+    result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert result.status == "complete"
+    assert result.uploaded_files == len(bundle.artifacts)
+    assert fake.peak >= 2  # files really overlapped in time
+
+
+def _stale_sha_client(app_config, logger, tmp_path, fake):
+    client = ArchiveOrgClient(
+        app_config,
+        ArchiveCredentials("access123", "secret123"),
+        logger,
+    )
+    client._get_item = lambda *args, **kwargs: fake
+
+    def _download(identifier, name, max_bytes):
+        if name == "SHA256SUMS":
+            return b"stale-checksums\n"
+        return (tmp_path / name).read_bytes()
+
+    client._download_remote_file = _download
+    return client
+
+
+def test_stale_remote_sha_after_upload_is_pending(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = FakeUploadItem(bundle.identifier)
+    client = _stale_sha_client(app_config, logger, tmp_path, fake)
+    with pytest.raises(RemoteIndexingPendingError):
+        client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+
+
+def test_finish_prepared_verify_is_strict(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    fake = FakeUploadItem(bundle.identifier)
+    fake.exists = True
+    fake.metadata = {
+        "youtube_id": "AbC_-123xyZ",
+        "identifier": bundle.identifier,
+        "archive_status": "uploading",
+    }
+    for artifact in bundle.artifacts:
+        fake.files[artifact.remote_name] = SimpleNamespace(
+            name=artifact.remote_name, size=artifact.size
+        )
+    client = _stale_sha_client(app_config, logger, tmp_path, fake)
+    with pytest.raises(UploadVerificationError) as excinfo:
+        client.finish_prepared_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert type(excinfo.value) is UploadVerificationError  # exact: not the pending subclass
 
 
 def test_indexing_timeout_is_pending_not_failure(app_config, logger) -> None:
@@ -362,6 +443,25 @@ class SslEofItem(FakeUploadItem):
             "(Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of "
             "protocol (_ssl.c:2427)')))\")"
         )
+
+
+class SlowUploadItem(FakeUploadItem):
+    def __init__(self, identifier):
+        super().__init__(identifier)
+        self._lock = threading.Lock()
+        self._active = 0
+        self.peak = 0
+
+    def upload(self, files, metadata, **kwargs):
+        with self._lock:
+            self._active += 1
+            self.peak = max(self.peak, self._active)
+        try:
+            time.sleep(0.05)
+            return super().upload(files, metadata, **kwargs)
+        finally:
+            with self._lock:
+                self._active -= 1
 
 
 class LandedThenOverloadItem(FakeUploadItem):

@@ -25,6 +25,7 @@ from .constants import (
     DEFAULT_MIN_FREE_GB,
     DEFAULT_SESSION_MINUTES,
     DEFAULT_SUB_LANGS,
+    DEFAULT_UPLOAD_MAX_CONCURRENCY,
     DEFAULT_UPLOAD_RETRIES,
     DEFAULT_UPLOAD_RETRIES_SLEEP,
     DEFAULT_UPLOAD_TIMEOUT,
@@ -77,6 +78,7 @@ KNOWN_KEYS = frozenset(
         "subtitle_languages",
         "upload_retries",
         "upload_retries_sleep",
+        "upload_max_concurrency",
         "upload_timeout_seconds",
         "verify_timeout_seconds",
         "verify_poll_seconds",
@@ -130,6 +132,7 @@ class AppConfig:
     huggingface_enabled: bool = False
     huggingface_repo_id: str = ""
     huggingface_private: bool = False
+    upload_max_concurrency: int = 8
 
     @property
     def state_dir(self) -> Path:
@@ -412,6 +415,9 @@ def load_config(path: Path) -> AppConfig:
         upload_retries=integer("upload_retries", DEFAULT_UPLOAD_RETRIES, minimum=0),
         upload_retries_sleep=integer(
             "upload_retries_sleep", DEFAULT_UPLOAD_RETRIES_SLEEP, minimum=1
+        ),
+        upload_max_concurrency=integer(
+            "upload_max_concurrency", DEFAULT_UPLOAD_MAX_CONCURRENCY, minimum=1
         ),
         upload_timeout_seconds=integer(
             "upload_timeout_seconds", DEFAULT_UPLOAD_TIMEOUT, minimum=30

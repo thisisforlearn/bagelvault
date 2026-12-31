@@ -49,6 +49,10 @@ subtitle_languages = "en.*"
 
 upload_retries = 3
 upload_retries_sleep = 30
+# Adaptive parallel file uploads: starts at 2 concurrent files, ramps
+# toward this cap while archive.org is fast/quiet, halves instantly on
+# overload or transport errors, never below 1. Set 1 for sequential.
+upload_max_concurrency = 8
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600
 verify_poll_seconds = 20
