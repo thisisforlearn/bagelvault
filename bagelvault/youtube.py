@@ -414,9 +414,10 @@ class YtDlpClient:
                     f"{BLOCKED_HELP} yt-dlp failed for {video_id} format {format_id}: {detail}"
                 )
             raise DownloadError(f"yt-dlp failed for {video_id} format {format_id}: {detail}")
-        # A successful download proves the session is not blocked: reset
-        # the consecutive-forbidden corroboration counter.
-        self._forbidden_videos.clear()
+        # A successful download of THIS video proves it is not blocked:
+        # drop only its own corroboration entry (other download workers'
+        # entries must survive; a global clear raced them).
+        self._forbidden_videos.discard(video_id)
         candidates = [output_path]
         if expected_ext:
             candidates.append(output_path.with_suffix(f".{expected_ext}"))
@@ -759,10 +760,15 @@ class YtDlpClient:
                         if self.download_progress_hook is not None and context is not None:
                             with contextlib.suppress(Exception):
                                 self.download_progress_hook(context[0], context[1], pct)
-                process.wait()
+                try:
+                    process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
             except BaseException:
                 process.kill()
-                process.wait()
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=60)
                 raise
             errors.seek(0)
             stderr_text = errors.read()

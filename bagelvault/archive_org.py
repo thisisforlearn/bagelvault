@@ -91,15 +91,19 @@ class AdaptiveLimiter:
         self._min = minimum
         self._max = max(minimum, int(max_concurrency))
         self._value = min(max(initial, float(minimum)), float(self._max))
+        self._lock = threading.Lock()
 
     def current(self) -> int:
-        return max(self._min, min(self._max, round(self._value)))
+        with self._lock:
+            return max(self._min, min(self._max, round(self._value)))
 
     def on_success(self) -> None:
-        self._value = min(float(self._max), self._value + 1.0 / max(self._value, 1.0))
+        with self._lock:
+            self._value = min(float(self._max), self._value + 1.0 / max(self._value, 1.0))
 
     def on_overload(self) -> None:
-        self._value = max(float(self._min), self._value / 2)
+        with self._lock:
+            self._value = max(float(self._min), self._value / 2)
 
 
 def _is_congested(elapsed_seconds: float, size_bytes: int) -> bool:
@@ -163,6 +167,8 @@ class ArchiveOrgClient:
         self.progress_bars = True
         self._upload_gate = threading.Condition()
         self._upload_inflight = 0
+        self._inflight_since: dict[tuple[str, str], float] = {}
+        self._inflight_alarmed: set[tuple[str, str]] = set()
         # Optional dashboard hook: fn(event, video_id, filename, size).
         self.file_progress_hook: Callable[[str, str, str, int], None] | None = None
         # Persistent sent-files journal (set by the runner): survives
@@ -171,46 +177,91 @@ class ArchiveOrgClient:
         self.journal_dir: Path | None = None
         self._journal_lock = threading.Lock()
 
-    def _journal_path(self, video_id: str) -> Path | None:
-        if self.journal_dir is None or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
-            return None
-        return self.journal_dir / f"{video_id}.json"
+    def _check_inflight_alarms_locked(self) -> None:
+        """Caller must hold _upload_gate. Logs once per stuck file."""
+        now = time.monotonic()
+        for key, started in list(self._inflight_since.items()):
+            if key in self._inflight_alarmed:
+                continue
+            if now - started > 1800:
+                self._inflight_alarmed.add(key)
+                self.logger.warning(
+                    "Upload of %s to %s in flight for over 30 minutes "
+                    "(read-gap timeout will abort stalled transfers)",
+                    key[1],
+                    key[0],
+                )
 
-    def _journal_sent(self, video_id: str, artifact) -> bool:
-        path = self._journal_path(video_id)
+    # Journal entries expire: a journaled file that still is not in the
+    # remote listing after this age is assumed lost and re-sent (a fresh
+    # entry only bridges normal listing lag).
+    JOURNAL_EXPIRY_SECONDS = 600
+
+    def _journal_path(self, identifier: str) -> Path | None:
+        if self.journal_dir is None or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{4,79}", identifier or ""
+        ):
+            return None
+        return self.journal_dir / f"{identifier}.json"
+
+    def _journal_entries(self, identifier: str) -> dict[str, dict]:
+        path = self._journal_path(identifier)
         if path is None:
-            return False
+            return {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
+            return {}
         files = data.get("files") if isinstance(data, dict) else None
-        return isinstance(files, dict) and files.get(artifact.remote_name) == artifact.sha256
+        if not isinstance(files, dict):
+            return {}
+        entries: dict[str, dict] = {}
+        for name, value in files.items():
+            if isinstance(value, dict):
+                entries[str(name)] = {
+                    "sha256": str(value.get("sha256") or ""),
+                    "sent_at": float(value.get("sent_at") or 0),
+                }
+            elif isinstance(value, str):  # legacy plain-sha entries: expired
+                entries[str(name)] = {"sha256": value, "sent_at": 0.0}
+        return entries
 
-    def _journal_record(self, bundle, artifact) -> None:
-        path = self._journal_path(bundle.video_id)
+    def _journal_entry(self, bundle, artifact) -> dict | None:
+        entry = self._journal_entries(bundle.identifier).get(artifact.remote_name)
+        if entry is None or entry.get("sha256") != artifact.sha256:
+            return None
+        return entry
+
+    def _journal_write(self, identifier: str, video_id: str, files: dict) -> None:
+        path = self._journal_path(identifier)
         if path is None:
             return
-        with self._journal_lock:
-            files: dict[str, str] = {}
-            try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict) and isinstance(existing.get("files"), dict):
-                    files = {str(k): str(v) for k, v in existing["files"].items()}
-            except (OSError, ValueError):
-                pass
-            files[artifact.remote_name] = artifact.sha256
-            with contextlib.suppress(OSError):
-                atomic_write_text(
-                    path,
-                    json.dumps(
-                        {"video_id": bundle.video_id, "files": files},
-                        sort_keys=True,
-                    ),
-                )
+        with contextlib.suppress(OSError):
+            atomic_write_text(
+                path,
+                json.dumps(
+                    {"identifier": identifier, "video_id": video_id, "files": files},
+                    sort_keys=True,
+                ),
+            )
 
-    def forget_journal(self, video_id: str) -> None:
-        path = self._journal_path(video_id)
+    def _journal_record(self, bundle, artifact) -> None:
+        with self._journal_lock:
+            files = self._journal_entries(bundle.identifier)
+            files[artifact.remote_name] = {
+                "sha256": artifact.sha256,
+                "sent_at": int(time.time()),
+            }
+            self._journal_write(bundle.identifier, bundle.video_id, files)
+
+    def _journal_forget_entry(self, bundle, artifact) -> None:
+        with self._journal_lock:
+            files = self._journal_entries(bundle.identifier)
+            if files.pop(artifact.remote_name, None) is not None:
+                self._journal_write(bundle.identifier, bundle.video_id, files)
+
+    def forget_journal(self, identifier: str) -> None:
+        path = self._journal_path(identifier)
         if path is not None:
             with self._journal_lock, contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
@@ -458,12 +509,16 @@ class ArchiveOrgClient:
         cancelled = threading.Event()
 
         def _task(artifact) -> int:
+            inflight_key = (bundle.identifier, artifact.remote_name)
             with self._upload_gate:
                 while self._upload_inflight >= limiter.current() and not cancelled.is_set():
                     self._upload_gate.wait(timeout=0.5)
+                    self._check_inflight_alarms_locked()
                 if cancelled.is_set():
                     raise _UploadCancelled
                 self._upload_inflight += 1
+                self._inflight_since[inflight_key] = time.monotonic()
+                self._check_inflight_alarms_locked()
             started = time.monotonic()
             try:
                 result = self._upload_one_file(item, bundle, artifact, upload_metadata)
@@ -490,6 +545,8 @@ class ArchiveOrgClient:
             finally:
                 with self._upload_gate:
                     self._upload_inflight -= 1
+                    self._inflight_since.pop(inflight_key, None)
+                    self._inflight_alarmed.discard(inflight_key)
                     self._upload_gate.notify_all()
 
         ordered = sorted(pending, key=lambda a: a.size, reverse=True)
@@ -543,19 +600,31 @@ class ArchiveOrgClient:
         whose resume pass then skips everything already remote.
         """
         self._hook("file_start", bundle, artifact)
-        if self._journal_sent(bundle.video_id, artifact):
-            self.logger.info(
-                "File %s recorded as sent in a previous pass; skipping re-send",
+        journal_entry = self._journal_entry(bundle, artifact)
+        if journal_entry is not None:
+            if self._remote_landed(bundle, artifact):
+                self._hook("file_done", bundle, artifact)
+                return 1
+            if time.time() - journal_entry["sent_at"] < self.JOURNAL_EXPIRY_SECONDS:
+                # Sent recently but listing lags: trust the journal briefly.
+                self.logger.info(
+                    "File %s recorded as sent (listing still lagging); skipping re-send",
+                    artifact.remote_name,
+                )
+                self._hook("file_done", bundle, artifact)
+                return 1
+            # Journal entry is stale and the file never appeared: the
+            # server lost it. Drop the entry and re-send for real.
+            self.logger.warning(
+                "Journal entry for %s expired without the file appearing remotely; re-sending",
                 artifact.remote_name,
             )
-            self._hook("file_done", bundle, artifact)
-            return 1
+            self._journal_forget_entry(bundle, artifact)
         # Listing lag: a file uploaded by a previous attempt may only
         # become visible some minutes later (S3 commit backlog). Re-check
         # right before sending each file, not just at bundle start.
         if self._remote_landed(bundle, artifact):
             self.logger.info("File %s already remote; skipping upload", artifact.remote_name)
-            self._journal_record(bundle, artifact)
             self._hook("file_done", bundle, artifact)
             return 1
         for attempt in range(2):
@@ -578,7 +647,14 @@ class ArchiveOrgClient:
                     ),
                     retries=0,
                     retries_sleep=self.config.upload_retries_sleep,
-                    request_kwargs={"timeout": self.config.upload_timeout_seconds},
+                    # Read-gap timeout: abort when zero bytes flow for
+                    # 300s (stall), instead of a trickling PUT hanging
+                    # indefinitely under a per-read 1800s timeout.
+                    request_kwargs={
+                        "timeout": (30, 300)
+                        if self.config.upload_timeout_seconds >= 300
+                        else self.config.upload_timeout_seconds
+                    },
                 )
                 responses = list(uploaded)
             except Exception as exc:  # library raises assorted IAError types
@@ -595,7 +671,6 @@ class ArchiveOrgClient:
                     "File %s already remote despite the upload error; not re-uploading it",
                     artifact.remote_name,
                 )
-                self._journal_record(bundle, artifact)
                 self._hook("file_done", bundle, artifact)
                 return 1
             overloaded = (error is not None and is_archive_overloaded(error)) or any(
@@ -718,7 +793,9 @@ class ArchiveOrgClient:
             item_url=self.item_url(identifier),
         )
 
-    def verify_remote_item(self, identifier: str, video_id: str) -> ArchiveResult:
+    def verify_remote_item(
+        self, identifier: str, video_id: str, *, wait_timeout: int | None = None
+    ) -> ArchiveResult:
         item = self._retry(
             "read item metadata",
             lambda: self._get_item(
@@ -760,6 +837,7 @@ class ArchiveOrgClient:
                 f"Remote archive manifest lists no files for {identifier}"
             )
         expected: dict[str, int] = {}
+        expected_md5: dict[str, str] = {}
         for entry in files:
             if not isinstance(entry, dict):
                 raise UploadVerificationError(f"Invalid manifest file entry for {identifier}")
@@ -768,7 +846,25 @@ class ArchiveOrgClient:
             if not isinstance(name, str) or not isinstance(size, int):
                 raise UploadVerificationError(f"Invalid manifest file entry for {identifier}")
             expected[name] = size
-        remote_files = self._wait_for_expected_files(item, identifier, expected)
+            if isinstance(entry.get("md5"), str) and entry["md5"]:
+                expected_md5[name] = entry["md5"].lower()
+        remote_files = self._wait_for_expected_files(
+            item, identifier, expected, timeout_seconds=wait_timeout
+        )
+        if expected_md5:
+            # Payload proof: archive.org's per-file MD5s vs the manifest's.
+            try:
+                item.refresh(request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT})
+                remote_map = self._remote_file_map(item)
+            except Exception as exc:
+                raise UploadVerificationError(
+                    f"Could not list remote files for {identifier}: {self._redact(exc)}"
+                ) from exc
+            for name, md5 in expected_md5.items():
+                remote_file = remote_map.get(name)
+                remote_md5 = getattr(remote_file, "md5", None) if remote_file else None
+                if remote_md5 and str(remote_md5).lower() != md5:
+                    raise UploadVerificationError(f"Remote md5 differs for {name} in {identifier}")
         checksum_bytes = self._download_remote_file(
             identifier, "SHA256SUMS", max_bytes=4 * 1024 * 1024
         )
@@ -793,6 +889,42 @@ class ArchiveOrgClient:
             total_size=sum(expected.values()),
             manifest_sha256=manifest_hash,
         )
+
+    def remote_files_ok(self, identifier: str) -> bool:
+        """True only when the remote listing matches the item's manifest
+        (names, sizes, and per-file MD5s where recorded). Used before
+        trusting a remote ``archive_status=complete`` flag: a still-
+        complete flag on a corrupted/incomplete item must fall through
+        to the repair upload path, never straight to local complete."""
+        try:
+            item = self._get_item(
+                identifier,
+                config=self._ia_config,
+                request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT},
+            )
+            if not item.exists:
+                return False
+            manifest_bytes = self._download_remote_file(
+                identifier, "archive-manifest.json", max_bytes=16 * 1024 * 1024
+            )
+            manifest = json.loads(manifest_bytes)
+            remote_map = self._remote_file_map(item)
+        except Exception:
+            return False
+        files = manifest.get("files") if isinstance(manifest, dict) else None
+        if not isinstance(files, list) or not files:
+            return False
+        for entry in files:
+            if not isinstance(entry, dict):
+                return False
+            remote_file = remote_map.get(str(entry.get("name") or ""))
+            if remote_file is None or _file_size(remote_file) != entry.get("size"):
+                return False
+            expected_md5 = entry.get("md5")
+            remote_md5 = getattr(remote_file, "md5", None)
+            if expected_md5 and remote_md5 and str(remote_md5).lower() != str(expected_md5).lower():
+                return False
+        return True
 
     def verify_bundle(self, bundle: ArchiveBundle) -> ArchiveResult:
         item = self._retry(
@@ -1072,6 +1204,17 @@ class ArchiveOrgClient:
                 raise
             except Exception as exc:
                 last_error = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in (429, 502, 503, 504):
+                    raise ArchiveOverloadedError(
+                        f"{ARCHIVE_OVERLOADED_HELP} archive.org failed to {label} "
+                        f"(HTTP {status}): {self._redact(exc)}"
+                    ) from exc
+                if status in (401, 403):
+                    raise UploadError(
+                        f"archive.org authentication failed while trying to {label}: "
+                        f"{self._redact(exc)}"
+                    ) from exc
                 if _is_auth_error(exc):
                     raise UploadError(
                         f"archive.org authentication failed while trying to {label}: "

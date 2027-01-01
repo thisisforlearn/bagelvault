@@ -37,6 +37,7 @@ from .utils import (
     atomic_write_text,
     check_free_space,
     human_bytes,
+    md5_file,
     sha256_file,
 )
 from .youtube import AuxiliaryFiles, YtDlpClient
@@ -63,6 +64,7 @@ class Artifact:
     sha256: str
     size: int
     description: str
+    md5: str = ""  # archive.org listing MD5s: payload proof without downloads
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +72,7 @@ class Artifact:
             "kind": self.kind,
             "size": self.size,
             "sha256": self.sha256,
+            "md5": self.md5,
             "description": self.description,
         }
 
@@ -542,6 +545,7 @@ def _artifact(path: Path, name: str, kind: str, description: str) -> Artifact:
         sha256=sha256_file(path),
         size=path.stat().st_size,
         description=description,
+        md5=md5_file(path),
     )
 
 

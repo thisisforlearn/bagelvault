@@ -1,0 +1,16 @@
+image: python:3.12-slim
+
+stages:
+  - ci
+
+ci:
+  stage: ci
+  before_script:
+    - apt-get update -y && apt-get install -y --no-install-recommends ffmpeg
+    - pip install -r requirements.txt
+    - pip install -e ".[dev]"
+  script:
+    - ruff check .
+    - ruff format --check .
+    - ty check bagelvault
+    - pytest -q

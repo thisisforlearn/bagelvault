@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from .archive_org import collection_exists
 from .artifacts import build_item_metadata_for_bundle
+from .backup import backup_state
 from .config import AppConfig, load_config, load_credentials
 from .errors import ArchiverError, ConfigError
 from .formats import build_archive_plan
@@ -191,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     status = subparsers.add_parser("status", help="Show local archive state")
     status.add_argument("--json", action="store_true", dest="as_json")
 
+    subparsers.add_parser("backup", help="Back up state DB + upload journal to work/backups/")
     subparsers.add_parser("pause", help="Stop after the current video")
     subparsers.add_parser("resume", help="Clear the pause marker")
     subparsers.add_parser("reset-failed", help="Retry failed and interrupted videos")
@@ -262,6 +264,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "build":
             return _build_local_previews(config, logger, args)
+        if args.command == "backup":
+            destination = backup_state(config, logger)
+            print(f"Backup: {destination}" if destination else "No state database to back up yet.")
+            return 0
         if args.command == "upload-hf":
             runner = ArchiverRunner(config, logger)
             options = RunOptions(

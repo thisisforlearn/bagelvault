@@ -252,7 +252,7 @@ def test_download_format_403_retried_with_fresh_url(tmp_path, logger, monkeypatc
     got = client.download_format("AbC_-123xyZ", "243", tmp_path / "video-243.webm")
     assert got.exists()
     assert len(calls) == 2
-    assert client._forbidden_videos == set()  # success resets corroboration
+    assert client._forbidden_videos == {"OtherVideo1"}  # only this video's entry cleared
 
 
 def test_fetch_escalates_to_cookies_and_retries(tmp_path, logger, monkeypatch) -> None:

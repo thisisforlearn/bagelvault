@@ -73,27 +73,36 @@ def test_congestion_detection() -> None:
 
 
 def test_journal_skips_resend_and_forgets(app_config, logger, tmp_path) -> None:
+    import time as _time
+
     bundle = _bundle_for(tmp_path)
     artifact = bundle.artifacts[0]
     client = ArchiveOrgClient(app_config, ArchiveCredentials("access123", "secret123"), logger)
     client.journal_dir = tmp_path / "journal"
     client._get_item = lambda *a, **k: SimpleNamespace(exists=False)
     client._journal_record(bundle, artifact)
-    assert client._journal_sent(bundle.video_id, artifact)
+    entry = client._journal_entry(bundle, artifact)
+    assert entry is not None and entry["sha256"] == artifact.sha256
 
     class ExplodingItem:
         def upload(self, *a, **k):
             raise AssertionError("must not re-send a journaled file")
 
-    # Journal hit returns before any upload call.
+    # Fresh journal entry: skip without calling upload (listing lags).
     assert client._upload_one_file(ExplodingItem(), bundle, artifact, {}) == 1
-    # Wrong sha in journal does not skip.
+    # Wrong sha in journal does not count as sent.
     other = SimpleNamespace(
         remote_name=artifact.remote_name, sha256="0" * 64, size=artifact.size, path=artifact.path
     )
-    assert not client._journal_sent(bundle.video_id, other)
-    client.forget_journal(bundle.video_id)
-    assert not client._journal_sent(bundle.video_id, artifact)
+    assert client._journal_entry(bundle, other) is None
+    # Expired entry (still not in listing): dropped and really re-sent.
+    entry["sent_at"] = _time.time() - client.JOURNAL_EXPIRY_SECONDS - 1
+    client._journal_write(bundle.identifier, bundle.video_id, {artifact.remote_name: entry})
+    fake = FakeUploadItem(bundle.identifier)
+    assert client._upload_one_file(fake, bundle, artifact, {}) == 1
+    assert artifact.remote_name in fake.files
+    client.forget_journal(bundle.identifier)
+    assert client._journal_entry(bundle, artifact) is None
 
 
 def test_file_progress_hook_events(app_config, logger, tmp_path) -> None:

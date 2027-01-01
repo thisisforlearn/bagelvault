@@ -21,6 +21,7 @@ from .artifacts import (
     build_item_metadata_for_bundle,
     remove_video_workdir,
 )
+from .backup import backup_state
 from .compare import compare
 from .config import AppConfig, load_credentials
 from .dashboard import UploadProgress, upload_dashboard
@@ -42,6 +43,7 @@ from .huggingface import HuggingFaceClient
 from .metadata import make_item_identifier
 from .net import check_hosts, is_online, keep_awake, progress, wait_for_internet
 from .state import (
+    STATUS_AWAITING_VERIFY,
     STATUS_COMPLETE,
     STATUS_DOWNLOADED,
     STATUS_FAILED,
@@ -189,7 +191,10 @@ def _fetch_or_cached_info(
     # A bundle already built locally (downloaded/prepared) is resumed from
     # its cached metadata without contacting YouTube at all — stopping and
     # resuming an upload must never refetch (or re-plan) a finished bundle.
-    if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED) and cached.exists():
+    if (
+        prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_AWAITING_VERIFY)
+        and cached.exists()
+    ):
         reuse_cached = True
     if not reuse_cached:
         return youtube.fetch_video_info(video_id)
@@ -214,6 +219,7 @@ class ArchiverRunner:
         self._hf_lock = threading.Lock()  # HfApi calls are serialized across workers
         self._progress: UploadProgress | None = None
         self._completed_ids: list[str] = []  # this run, for the checksum sweep
+        self._defer_cleanup = False  # local files stay until the sweep passes
         self.youtube = YtDlpClient(config, logger)
         self.builder = BundleBuilder(config, self.youtube, logger)
 
@@ -230,7 +236,9 @@ class ArchiverRunner:
         client = ArchiveOrgClient(self.config, credentials, self.logger)
         client.journal_dir = self.config.state_dir / "upload-journal"
         client.progress_bars = self.config.upload_max_concurrency <= 1
-        hf_client = self._make_hf_client()
+        hf_client = None  # HF is separate-only via the upload-hf command
+        self._defer_cleanup = True  # locals deleted only after the checksum sweep
+        self._backup_quiet()
         keep_awake()
         report = RunReport()
         started = time.monotonic()
@@ -302,55 +310,57 @@ class ArchiverRunner:
             dashboard_stack.enter_context(
                 upload_dashboard(tracker, self.logger, lambda: client._upload_limiter.current())
             )
-            if self.config.run_download_lookahead > 0:
-                self._run_pipeline_loop(
-                    store, client, hf_client, records, report, options, deadline
-                )
-            else:
-                for number, record in enumerate(records, 1):
-                    if self._pause_requested():
-                        report.paused = True
-                        self.logger.warning("Pause marker found; stopping after current item")
-                        break
-                    if time.monotonic() >= deadline:
-                        report.session_exhausted = True
-                        self.logger.warning("Session time budget exhausted")
-                        break
-                    if not self._wait_online(report, deadline):
-                        break
-                    if self._remote_complete_resilient(
-                        client, record, options.reconcile, store, report, deadline
-                    ):
-                        self._progress_tick("Batch (run)", number, len(records))
-                        continue
-                    free_gib = disk_free_gib(self.config.downloads_dir)
-                    if free_gib < self.config.min_free_gb:
-                        report.disk_low = True
-                        self.logger.error(
-                            "Only %.1f GiB free; stopping before starting %s",
-                            free_gib,
-                            record.video_id,
-                        )
-                        break
-                    report.processed += 1
-                    self._resilient(
-                        store,
-                        client,
-                        record.video_id,
-                        report,
-                        options.reuse_cached_info,
-                        options.force,
-                        deadline,
-                        hf_client=hf_client,
+            try:
+                if self.config.run_download_lookahead > 0:
+                    self._run_pipeline_loop(
+                        store, client, hf_client, records, report, options, deadline
                     )
-                    self._progress_tick("Batch (run)", number, len(records))
-                    if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
-                        break
-                    if number < len(records) and not self._pace(report):
-                        break
-            dashboard_stack.close()
-            self._progress = None
-            self.youtube.download_progress_hook = None
+                else:
+                    for number, record in enumerate(records, 1):
+                        if self._pause_requested():
+                            report.paused = True
+                            self.logger.warning("Pause marker found; stopping after current item")
+                            break
+                        if time.monotonic() >= deadline:
+                            report.session_exhausted = True
+                            self.logger.warning("Session time budget exhausted")
+                            break
+                        if not self._wait_online(report, deadline):
+                            break
+                        if self._remote_complete_resilient(
+                            client, record, options.reconcile, store, report, deadline
+                        ):
+                            self._progress_tick("Batch (run)", number, len(records))
+                            continue
+                        free_gib = disk_free_gib(self.config.downloads_dir)
+                        if free_gib < self.config.min_free_gb:
+                            report.disk_low = True
+                            self.logger.error(
+                                "Only %.1f GiB free; stopping before starting %s",
+                                free_gib,
+                                record.video_id,
+                            )
+                            break
+                        report.processed += 1
+                        self._resilient(
+                            store,
+                            client,
+                            record.video_id,
+                            report,
+                            options.reuse_cached_info,
+                            options.force,
+                            deadline,
+                            hf_client=hf_client,
+                        )
+                        self._progress_tick("Batch (run)", number, len(records))
+                        if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                            break
+                        if number < len(records) and not self._pace(report):
+                            break
+            finally:
+                dashboard_stack.close()
+                self._progress = None
+                self.youtube.download_progress_hook = None
             self._verify_sweep(store, client, report)
             self._save_discovery_report(store, report)
             counts = store.counts()
@@ -385,6 +395,7 @@ class ArchiverRunner:
                 "The creator's written permission has not been acknowledged in the config"
             )
         keep_awake()
+        self._backup_quiet()
         report = RunReport()
         started = time.monotonic()
         deadline = started + self.config.session_minutes * 60
@@ -454,7 +465,9 @@ class ArchiverRunner:
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
         client.journal_dir = self.config.state_dir / "upload-journal"
-        hf_client = self._make_hf_client()
+        hf_client = None  # HF is separate-only via the upload-hf command
+        self._defer_cleanup = True  # locals deleted only after the checksum sweep
+        self._backup_quiet()
         keep_awake()
         report = RunReport()
         started = time.monotonic()
@@ -465,7 +478,11 @@ class ArchiverRunner:
             wanted = set(options.only_ids)
 
             def _uploadable(record) -> bool:
-                if record.status in (STATUS_DOWNLOADED, STATUS_PREPARED):
+                if record.status in (
+                    STATUS_DOWNLOADED,
+                    STATUS_PREPARED,
+                    STATUS_AWAITING_VERIFY,
+                ):
                     return True
                 if record.status == STATUS_INTERRUPTED:
                     # Only interruptions that left a complete bundle behind.
@@ -481,7 +498,11 @@ class ArchiverRunner:
             # Fresh uploads first; already-uploaded items awaiting remote
             # verification (prepared) are finalized after, so indexing lag
             # never blocks the next file upload.
-            records.sort(key=lambda record: 1 if record.status == STATUS_PREPARED else 0)
+            records.sort(
+                key=lambda record: (
+                    1 if record.status in (STATUS_PREPARED, STATUS_AWAITING_VERIFY) else 0
+                )
+            )
             if options.limit is not None:
                 records = records[: options.limit]
             if not records:
@@ -503,35 +524,37 @@ class ArchiverRunner:
             dashboard_stack.enter_context(
                 upload_dashboard(tracker, self.logger, lambda: client._upload_limiter.current())
             )
-            if workers > 1:
-                self._upload_parallel(
-                    store, client, hf_client, records, report, options, deadline, workers
-                )
-            else:
-                for number, record in enumerate(records, 1):
-                    if self._pause_requested():
-                        report.paused = True
-                        break
-                    if not self._wait_online(report, deadline):
-                        break
-                    self.logger.info("Upload %d/%d", number, len(records))
-                    report.processed += 1
-                    self._resilient(
-                        store,
-                        client,
-                        record.video_id,
-                        report,
-                        True,
-                        options.force,
-                        deadline,
-                        hf_client=hf_client,
+            try:
+                if workers > 1:
+                    self._upload_parallel(
+                        store, client, hf_client, records, report, options, deadline, workers
                     )
-                    self._progress_tick("All uploads", number, len(records))
-                    if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
-                        break
-                    self._requeue_retryable_failure(store, record.video_id)
-            dashboard_stack.close()
-            self._progress = None
+                else:
+                    for number, record in enumerate(records, 1):
+                        if self._pause_requested():
+                            report.paused = True
+                            break
+                        if not self._wait_online(report, deadline):
+                            break
+                        self.logger.info("Upload %d/%d", number, len(records))
+                        report.processed += 1
+                        self._resilient(
+                            store,
+                            client,
+                            record.video_id,
+                            report,
+                            True,
+                            options.force,
+                            deadline,
+                            hf_client=hf_client,
+                        )
+                        self._progress_tick("All uploads", number, len(records))
+                        if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                            break
+                        self._requeue_retryable_failure(store, record.video_id)
+            finally:
+                dashboard_stack.close()
+                self._progress = None
             self._verify_sweep(store, client, report)
         report.elapsed_seconds = time.monotonic() - started
         return report
@@ -759,13 +782,14 @@ class ArchiverRunner:
         ids = list(self._completed_ids)
         self._completed_ids = []
         if not ids or client is None:
+            self._defer_cleanup = False
             return
         self.logger.info("Verifying %d completed item(s) (checksum sweep)...", len(ids))
 
         def _check(video_id: str):
             identifier = make_item_identifier(self.config, video_id)
             try:
-                client.verify_remote_item(identifier, video_id)
+                client.verify_remote_item(identifier, video_id, wait_timeout=600)
                 return video_id, None
             except RemoteIndexingPendingError as exc:
                 return video_id, ("pending", str(exc))
@@ -788,15 +812,15 @@ class ArchiverRunner:
                     continue
                 kind, message = outcome
                 if kind == "bad":
-                    self._safe_set_status(
-                        store,
-                        video_id,
-                        STATUS_DOWNLOADED,
-                        f"Verification sweep failed, will repair: {message}",
-                    )
-                    report.completed = max(0, report.completed - 1)
-                    report.failed += 1
-                    report.errors.append(f"{video_id}: verification sweep: {message}")
+                    # Atomic complete->downloaded consuming one attempt, so
+                    # repair cycles are bounded by max_attempts.
+                    if store.downgrade_completed(
+                        video_id, f"Verification sweep failed, will repair: {message}"
+                    ):
+                        report.completed = max(0, report.completed - 1)
+                        report.failed += 1
+                        report.errors.append(f"{video_id}: verification sweep: {message}")
+                        self._track_phase(video_id, "failed")
                     self.logger.error(
                         "Verification sweep failed for %s (queued for repair): %s",
                         video_id,
@@ -808,6 +832,20 @@ class ArchiverRunner:
                         video_id,
                         message,
                     )
+        # Deferred cleanup: only now (post-sweep) may locals be deleted.
+        # Downgraded items keep their files for repair without re-download.
+        self._defer_cleanup = False
+        for video_id in ids:
+            current = store.get(video_id)
+            if current is not None and current.status == STATUS_COMPLETE:
+                self._do_cleanup(video_id)
+
+    def _backup_quiet(self) -> None:
+        """Best-effort state backup; never blocks a run on backup failure."""
+        try:
+            backup_state(self.config, self.logger)
+        except Exception:
+            self.logger.warning("State backup failed; continuing", exc_info=True)
 
     def _make_hf_client(self) -> HuggingFaceClient | None:
         if not self.config.huggingface_enabled:
@@ -829,6 +867,7 @@ class ArchiverRunner:
                 "(format: owner/dataset-name, e.g. neko-i-am-a-cat/theplainbagel-archive)"
             )
         hf_client = HuggingFaceClient(self.config, self.logger)
+        self._backup_quiet()
         keep_awake()
         report = RunReport()
         started = time.monotonic()
@@ -839,7 +878,11 @@ class ArchiverRunner:
             wanted = set(options.only_ids)
 
             def _uploadable(record) -> bool:
-                if record.status in (STATUS_DOWNLOADED, STATUS_PREPARED):
+                if record.status in (
+                    STATUS_DOWNLOADED,
+                    STATUS_PREPARED,
+                    STATUS_AWAITING_VERIFY,
+                ):
                     return True
                 if record.status == STATUS_INTERRUPTED:
                     bundle = self.config.downloads_dir / record.video_id / "bundle"
@@ -1094,7 +1137,8 @@ class ArchiverRunner:
     ) -> None:
         restore = (
             prior_status
-            if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_INTERRUPTED)
+            if prior_status
+            in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_INTERRUPTED, STATUS_AWAITING_VERIFY)
             else STATUS_PENDING
         )
         self._safe_set_status(store, video_id, restore, error, item_id)
@@ -1103,10 +1147,9 @@ class ArchiverRunner:
         self, store: StateStore, video_id: str, status: str, error=None, item_id: str | None = None
     ) -> None:
         try:
-            current = store.get(video_id)
-            if current is not None and current.status == STATUS_COMPLETE:
-                return  # never overwrite a completed record (pipeline races)
-            store.set_status(video_id, status, error=error, item_id=item_id)
+            # Atomic conditional transition: never overwrite a completed
+            # record, with no get/set TOCTOU window between workers.
+            store.set_status_if_not_complete(video_id, status, error=error, item_id=item_id)
         except Exception:
             self.logger.exception("Could not update state for %s to %s", video_id, status)
 
@@ -1356,9 +1399,21 @@ class ArchiverRunner:
             self.logger.error(message)
             return True
         if remote.complete:
+            # Never trust the flag alone: a corrupted/incomplete item can
+            # carry archive_status=complete remotely. Verify the listing
+            # against the manifest (sizes + MD5s); on mismatch fall
+            # through to the repair upload path instead of completing.
+            if not client.remote_files_ok(identifier):
+                self.logger.warning(
+                    "Remote item %s is flagged complete but its files don't match "
+                    "its manifest; repairing via upload path",
+                    identifier,
+                )
+                return False
             self.logger.info("Remote archive already complete: %s", remote.item_url)
             store.mark_complete(video_id, identifier)
-            self._forget_journal(client, video_id)
+            self._forget_journal(client, identifier)
+            self._completed_ids.append(video_id)
             self._track_phase(video_id, "done")
             report.skipped += 1
             self._cleanup(video_id)
@@ -1461,14 +1516,16 @@ class ArchiverRunner:
             metadata["archive_file_count"] = str(len(bundle.artifacts))
             metadata["archive_total_bytes"] = str(bundle.total_size)
             if client is None:
-                store.set_status(video_id, STATUS_DOWNLOADED, item_id=identifier)
-                report.downloaded += 1
+                if store.set_status_if_not_complete(
+                    video_id, STATUS_DOWNLOADED, item_id=identifier
+                ):
+                    report.downloaded += 1
                 return
             if self._pause_requested() or (deadline is not None and time.monotonic() >= deadline):
                 # Bundle is built and kept locally; upload next run without
                 # re-downloading. PAUSE/deadline are honoured at this phase
                 # gate (mid-download interrupt remains "after current step").
-                store.set_status(video_id, STATUS_DOWNLOADED, item_id=identifier)
+                store.set_status_if_not_complete(video_id, STATUS_DOWNLOADED, item_id=identifier)
                 if self._pause_requested():
                     report.paused = True
                 else:
@@ -1479,14 +1536,14 @@ class ArchiverRunner:
                 return
             store.set_status(video_id, STATUS_PREPARED, item_id=identifier)
             store.set_status(video_id, STATUS_UPLOADING, item_id=identifier)
-            if prior_status == STATUS_PREPARED:
+            if prior_status in (STATUS_PREPARED, STATUS_AWAITING_VERIFY):
                 # Files already sent in an earlier pass; only verify/finalize
                 # remains — never re-enter the upload path for this item.
                 result = client.finish_prepared_bundle(bundle, metadata)
             else:
                 result = client.archive_bundle(bundle, metadata, force=force)
             store.mark_complete(video_id, identifier)
-            self._forget_journal(client, video_id)
+            self._forget_journal(client, identifier)
             self._completed_ids.append(video_id)
             self._track_phase(video_id, "done")
             report.completed += 1
@@ -1527,7 +1584,7 @@ class ArchiverRunner:
             store.refund_attempt(video_id)
             restore = (
                 prior_status
-                if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED)
+                if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_AWAITING_VERIFY)
                 else STATUS_PENDING
             )
             self._safe_set_status(store, video_id, restore, str(exc), item_id)
@@ -1541,7 +1598,13 @@ class ArchiverRunner:
             store.refund_attempt(video_id)
             restore = (
                 prior_status
-                if prior_status in (STATUS_DOWNLOADED, STATUS_PREPARED, STATUS_INTERRUPTED)
+                if prior_status
+                in (
+                    STATUS_DOWNLOADED,
+                    STATUS_PREPARED,
+                    STATUS_INTERRUPTED,
+                    STATUS_AWAITING_VERIFY,
+                )
                 else STATUS_PENDING
             )
             self._safe_set_status(store, video_id, restore, str(exc), item_id)
@@ -1550,11 +1613,12 @@ class ArchiverRunner:
             self.logger.error("archive.org overloaded during %s; backing off", video_id)
         except RemoteIndexingPendingError as exc:
             # Uploaded fine; archive.org's listing just hasn't caught up.
-            # Park as prepared (attempt refunded) — the next upload pass
-            # verifies without re-sending a single file.
+            # Park as awaiting_verify (attempt refunded) — the next upload
+            # pass verifies without re-sending a single file. This status
+            # is not "active", so reset_stale never clobbers it.
             store.refund_attempt(video_id)
             self._track_phase(video_id, "parked")
-            self._safe_set_status(store, video_id, STATUS_PREPARED, str(exc), item_id)
+            self._safe_set_status(store, video_id, STATUS_AWAITING_VERIFY, str(exc), item_id)
             report.skipped += 1
             self.logger.warning(
                 "Uploaded %s to archive.org; remote listing still catching up, "
@@ -1593,6 +1657,11 @@ class ArchiverRunner:
         )
 
     def _cleanup(self, video_id: str) -> None:
+        if self._defer_cleanup:
+            return  # deleted after the end-of-run checksum sweep instead
+        self._do_cleanup(video_id)
+
+    def _do_cleanup(self, video_id: str) -> None:
         if not self.config.cleanup_after_upload:
             return
         try:

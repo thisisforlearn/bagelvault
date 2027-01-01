@@ -38,6 +38,7 @@ STATUS_PREPARED = "prepared"
 STATUS_DOWNLOADED = "downloaded"
 STATUS_UPLOADING = "uploading"
 STATUS_COMPLETE = "complete"
+STATUS_AWAITING_VERIFY = "awaiting_verify"
 STATUS_FAILED = "failed"
 STATUS_INTERRUPTED = "interrupted"
 STATUS_LIVE = "live"
@@ -52,6 +53,7 @@ RETRYABLE_STATUSES = (
     STATUS_INTERRUPTED,
     STATUS_LIVE,
     STATUS_UPCOMING,
+    STATUS_AWAITING_VERIFY,
 )
 TERMINAL_STATUSES = (STATUS_COMPLETE, STATUS_UNAVAILABLE)
 
@@ -184,20 +186,30 @@ class StateStore:
     def reset_stale(self) -> int:
         # An interrupted attempt is not a failure: refund it, so stopping
         # (Ctrl+C / kill) and resuming never burns attempts toward
-        # max_attempts for work that never completed.
+        # max_attempts for work that never completed. Refund only applies
+        # to prepared/uploading (network-bound phases a hard kill can
+        # interrupt); a running record that keeps dying (deterministic
+        # crash loop in download/build) still burns attempts and strands
+        # loudly instead of looping forever.
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
         with self.connection:
             cursor = self.connection.execute(
                 f"""
                 UPDATE videos
                 SET status = ?, updated_at = ?, last_error = ?,
-                    attempts = MAX(attempts - 1, 0)
+                    attempts = CASE
+                        WHEN status IN (?, ?)
+                        THEN MAX(attempts - 1, 0)
+                        ELSE attempts
+                    END
                 WHERE status IN ({placeholders})
                 """,
                 (
                     STATUS_INTERRUPTED,
                     utc_iso(),
                     "Previous process stopped before the video finished",
+                    STATUS_PREPARED,
+                    STATUS_UPLOADING,
                     *ACTIVE_STATUSES,
                 ),
             )
@@ -337,6 +349,48 @@ class StateStore:
             )
         if cursor.rowcount != 1:
             raise StateError(f"Unknown video in state database: {video_id}")
+
+    @_serialized
+    def set_status_if_not_complete(
+        self,
+        video_id: str,
+        status: str,
+        *,
+        error: str | None = None,
+        item_id: str | None = None,
+    ) -> bool:
+        """Atomic conditional transition: never overwrite a completed
+        record (pipeline workers racing a remote-complete mark)."""
+        now = utc_iso()
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE videos
+                SET status = ?, last_error = ?, updated_at = ?,
+                    last_checked_at = ?,
+                    item_id = COALESCE(?, item_id)
+                WHERE video_id = ? AND status <> 'complete'
+                """,
+                (status, _short_error(error), now, now, item_id, video_id),
+            )
+        return cursor.rowcount == 1
+
+    @_serialized
+    def downgrade_completed(self, video_id: str, error: str) -> bool:
+        """Sweep repair path: complete -> downloaded, consuming one
+        attempt so repair cycles are bounded by max_attempts."""
+        now = utc_iso()
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE videos
+                SET status = ?, attempts = attempts + 1, last_error = ?,
+                    updated_at = ?, last_checked_at = ?, completed_at = NULL
+                WHERE video_id = ? AND status = 'complete'
+                """,
+                (STATUS_DOWNLOADED, _short_error(error), now, now, video_id),
+            )
+        return cursor.rowcount == 1
 
     @_serialized
     def mark_complete(self, video_id: str, item_id: str) -> None:

@@ -50,7 +50,9 @@ def test_stale_and_retry_reset(tmp_path) -> None:
         assert store.reset_stale() == 1
         record = store.get("aaaaaaaaaaa")
         assert record.status == "interrupted"
-        assert record.attempts == 0  # interrupted attempt refunded, not burned
+        # RUNNING (download/build phase) is NOT refunded: a deterministic
+        # crash loop must still exhaust attempts instead of looping forever.
+        assert record.attempts == 1
         store.start_attempt("aaaaaaaaaaa")
         store.set_status("aaaaaaaaaaa", STATUS_FAILED, error="x")
         assert store.reset_failed() == 1
@@ -85,6 +87,19 @@ def test_store_concurrent_workers(tmp_path) -> None:
             record = store.get(vid)
             assert record.status == STATUS_DOWNLOADED
             assert record.attempts == 0  # 5 starts paired with 5 refunds, no lost updates
+
+
+def test_downgrade_completed_is_atomic_and_bounded(tmp_path) -> None:
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        store.upsert_many(_videos())
+        assert store.downgrade_completed("aaaaaaaaaaa", "bad") is False  # not complete
+        store.start_attempt("aaaaaaaaaaa")
+        store.mark_complete("aaaaaaaaaaa", "theplainbagel-aaaaaaaaaaa")
+        assert store.downgrade_completed("aaaaaaaaaaa", "sweep mismatch") is True
+        record = store.get("aaaaaaaaaaa")
+        assert record.status == "downloaded"
+        assert record.attempts == 2  # start_attempt (1) + downgrade consumes one more
+        assert store.downgrade_completed("aaaaaaaaaaa", "again") is False
 
 
 def test_only_ids_filter(tmp_path) -> None:

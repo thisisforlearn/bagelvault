@@ -109,8 +109,9 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
             digest.update(chunk)
     value = digest.hexdigest()
-    with _hash_cache_lock:
-        _hash_cache[("sha256", *key)] = value
+    if _hash_cache_key(path) == key:  # unchanged during read: safe to cache
+        with _hash_cache_lock:
+            _hash_cache[("sha256", *key)] = value
     return value
 
 
@@ -125,8 +126,9 @@ def md5_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
             digest.update(chunk)
     value = digest.hexdigest()
-    with _hash_cache_lock:
-        _hash_cache[("md5", *key)] = value
+    if _hash_cache_key(path) == key:  # unchanged during read: safe to cache
+        with _hash_cache_lock:
+            _hash_cache[("md5", *key)] = value
     return value
 
 

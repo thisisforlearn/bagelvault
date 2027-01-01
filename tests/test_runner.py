@@ -82,11 +82,18 @@ def test_cleanup_removes_completed_video_directory(app_config) -> None:
 
 
 class FakeArchiveClient:
-    def __init__(self, state: RemoteState):
+    def __init__(self, state: RemoteState, files_ok: bool = True):
         self.state = state
+        self._files_ok = files_ok
 
     def remote_state(self, identifier: str, video_id: str) -> RemoteState:
         return self.state
+
+    def remote_files_ok(self, identifier: str) -> bool:
+        return self._files_ok
+
+    def forget_journal(self, identifier: str) -> None:
+        pass
 
 
 def _prepared_store(tmp_path):
@@ -126,6 +133,61 @@ def test_remote_complete_item_is_skipped(app_config, tmp_path) -> None:
         )
         assert store.get("AbC_-123xyZ").status == "complete"
         assert report.skipped == 1
+    finally:
+        store.close()
+
+
+def test_remote_complete_flag_with_bad_files_falls_through(app_config, tmp_path) -> None:
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    report = RunReport()
+    store = _prepared_store(tmp_path)
+    try:
+        state = RemoteState(
+            identifier="theplainbagel-AbC_-123xyZ",
+            exists=True,
+            owned=True,
+            complete=True,
+            youtube_id="AbC_-123xyZ",
+            item_url="https://archive.org/details/theplainbagel-AbC_-123xyZ",
+        )
+        assert (
+            runner._remote_already_complete(
+                FakeArchiveClient(state, files_ok=False),
+                "AbC_-123xyZ",
+                "running",
+                False,
+                store,
+                report,
+            )
+            is False
+        )
+        assert store.get("AbC_-123xyZ").status != "complete"
+    finally:
+        store.close()
+
+
+def test_verify_sweep_downgrades_definite_mismatch(app_config, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from bagelvault.errors import UploadVerificationError
+
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    store.open()
+    try:
+        store.upsert_many([DiscoveredVideo("AbC_-123xyZ", "u", "A")])
+        store.mark_complete("AbC_-123xyZ", "theplainbagel-AbC_-123xyZ")
+        runner._completed_ids = ["AbC_-123xyZ"]
+
+        def _bad(identifier, video_id, **kwargs):
+            raise UploadVerificationError("Remote md5 differs for video.mp4")
+
+        report = RunReport(completed=1)
+        runner._verify_sweep(store, SimpleNamespace(verify_remote_item=_bad), report)
+        record = store.get("AbC_-123xyZ")
+        assert record.status == "downloaded"  # actually downgraded (was a no-op bug)
+        assert record.attempts == 1  # downgrade consumed one attempt
+        assert report.completed == 0 and report.failed == 1
     finally:
         store.close()
 
@@ -397,10 +459,10 @@ def test_overloaded_preserves_downloaded_and_refunds(app_config, tmp_path, monke
         store.close()
 
 
-def test_indexing_pending_parks_as_prepared(app_config, tmp_path, monkeypatch) -> None:
+def test_indexing_pending_parks_as_awaiting_verify(app_config, tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
 
-    from bagelvault.state import STATUS_PREPARED
+    from bagelvault.state import STATUS_AWAITING_VERIFY
 
     runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
     store = StateStore(tmp_path / "state.sqlite3")
@@ -434,7 +496,7 @@ def test_indexing_pending_parks_as_prepared(app_config, tmp_path, monkeypatch) -
         report = RunReport()
         runner._process_record(store, client, "AbC_-123xyZ", report)
         record = store.get("AbC_-123xyZ")
-        assert record.status == STATUS_PREPARED
+        assert record.status == STATUS_AWAITING_VERIFY
         assert record.attempts == 0  # refunded
         assert report.skipped == 1
         assert report.failed == 0
