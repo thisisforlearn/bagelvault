@@ -374,7 +374,9 @@ class ArchiveOrgClient:
             return self.archive_bundle(bundle, metadata)
         self._assert_owned_item(item, bundle)
         upload_metadata = _clean_metadata({**metadata, "archive_status": "uploading"})
-        wait_timeout = max(self.config.verify_timeout_seconds, 600)
+        # Listing lag under S3 overload routinely exceeds 10 minutes
+        # (observed 25+ min); a 10-min verify window just re-parks forever.
+        wait_timeout = max(self.config.verify_timeout_seconds, 1800)
         self._hook("verifying", bundle, None)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=wait_timeout)
         self._verify_remote_checksums(
