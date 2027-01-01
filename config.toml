@@ -44,7 +44,7 @@ ytdlp_extractor_args = ""
 ytdlp_retries = 10
 fragment_retries = 10
 socket_timeout = 30
-concurrent_fragments = 4
+concurrent_fragments = 8
 subtitle_languages = "en.*"
 
 upload_retries = 3
@@ -52,14 +52,16 @@ upload_retries_sleep = 30
 # Adaptive parallel file uploads: starts at 2 concurrent files, ramps
 # toward this cap while archive.org is fast/quiet, halves instantly on
 # overload or transport errors, never below 1. Set 1 for sequential.
-upload_max_concurrency = 8
+upload_max_concurrency = 16
 # Items uploaded in parallel by `upload` (each still bounded globally by
 # upload_max_concurrency concurrent files). 1 = fully sequential.
-upload_item_parallelism = 4
+upload_item_parallelism = 10
 # run() pipeline: keep downloading/building this many upcoming items
 # while the current one uploads (uses spare download bandwidth; disk
 # holds at most ~2 items at once). 0 = old fully-sequential run.
-run_download_lookahead = 1
+run_download_lookahead = 2
+# Concurrent download/build workers in the run() pipeline.
+download_workers = 2
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600
 verify_poll_seconds = 20

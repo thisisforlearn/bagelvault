@@ -174,9 +174,9 @@ def test_env_browser_overrides_toml_file(tmp_path, monkeypatch) -> None:
 
 def test_upload_item_parallelism_bounds(tmp_path) -> None:
     config = load_config(ROOT / "config.toml")
-    assert config.upload_item_parallelism == 4  # shipped default
+    assert config.upload_item_parallelism == 10  # shipped default
     source = (ROOT / "config.toml").read_text(encoding="utf-8")
-    source = source.replace("upload_item_parallelism = 4", "upload_item_parallelism = 99")
+    source = source.replace("upload_item_parallelism = 10", "upload_item_parallelism = 99")
     path = tmp_path / "config.toml"
     path.write_text(source, encoding="utf-8")
     with pytest.raises(ConfigError, match="upload_item_parallelism"):
@@ -187,11 +187,11 @@ def test_upload_item_parallelism_bounds(tmp_path) -> None:
 
 def test_run_download_lookahead_bounds(tmp_path) -> None:
     config = load_config(ROOT / "config.toml")
-    assert config.run_download_lookahead == 1
+    assert config.run_download_lookahead == 2
     with pytest.raises(ConfigError, match="run_download_lookahead"):
         config.with_overrides(run_download_lookahead=5)
     source = (ROOT / "config.toml").read_text(encoding="utf-8")
-    source = source.replace("run_download_lookahead = 1", "run_download_lookahead = 9")
+    source = source.replace("run_download_lookahead = 2", "run_download_lookahead = 9")
     path = tmp_path / "config.toml"
     path.write_text(source, encoding="utf-8")
     with pytest.raises(ConfigError, match="run_download_lookahead"):

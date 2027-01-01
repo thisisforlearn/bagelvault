@@ -352,7 +352,9 @@ class ArchiveOrgClient:
         grace = min(60, max(self.config.verify_poll_seconds, 1))
         self._hook("verifying", bundle, None)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=grace)
-        self._verify_or_pending(item, bundle)
+        # Complete on listing+sizes (decided 2027-01-01): full checksum
+        # verification runs in the runner's end-of-run sweep, so a lagging
+        # checksum download can no longer block or fail uploads.
         return self._finalize_bundle(item, bundle, upload_metadata, remote_files, uploaded_files)
 
     def finish_prepared_bundle(
@@ -379,9 +381,7 @@ class ArchiveOrgClient:
         wait_timeout = max(self.config.verify_timeout_seconds, 1800)
         self._hook("verifying", bundle, None)
         remote_files = self._wait_for_remote_files(item, bundle, timeout_seconds=wait_timeout)
-        self._verify_remote_checksums(
-            item, bundle
-        )  # strict: prepared pass must not loop on corruption
+        # Listing+sizes complete (see archive_bundle); checksum sweep later.
         if _metadata_first((item.metadata or {}).get("archive_status")) == "complete":
             return ArchiveResult(
                 identifier=bundle.identifier,
@@ -395,29 +395,6 @@ class ArchiveOrgClient:
                 ),
             )
         return self._finalize_bundle(item, bundle, upload_metadata, remote_files, 0)
-
-    # Mismatch wordings that can mean "archive.org served the previous
-    # attempt's bytes while the fresh commit lags" rather than corruption.
-    # Only treated as pending right after a fresh upload (archive_bundle);
-    # the verify-only prepared pass verifies strictly, so genuine
-    # corruption still fails loudly there instead of looping forever.
-    _PENDING_VERIFY_MARKERS = (
-        "could not download remote",
-        "differs from the local file",
-        "hash mismatch",
-        "hash differs",
-        "remote md5 differs",
-    )
-
-    def _verify_or_pending(self, item: Any, bundle: ArchiveBundle) -> None:
-        try:
-            self._verify_remote_checksums(item, bundle)
-        except UploadVerificationError as exc:
-            if any(marker in str(exc).lower() for marker in self._PENDING_VERIFY_MARKERS):
-                raise RemoteIndexingPendingError(
-                    f"Remote verification not settled yet for {bundle.identifier}: {exc}"
-                ) from exc
-            raise
 
     def _finalize_bundle(
         self,

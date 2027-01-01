@@ -188,15 +188,20 @@ def _stale_sha_client(app_config, logger, tmp_path, fake):
     return client
 
 
-def test_stale_remote_sha_after_upload_is_pending(app_config, logger, tmp_path) -> None:
+def test_stale_remote_sha_after_upload_still_completes(app_config, logger, tmp_path) -> None:
+    # Completion is on listing+sizes now; checksum verification is deferred
+    # to the runner sweep (strict there), so a lagging/stale remote SHA
+    # served right after upload must not block or fail the upload.
     bundle = _bundle_for(tmp_path)
     fake = FakeUploadItem(bundle.identifier)
     client = _stale_sha_client(app_config, logger, tmp_path, fake)
-    with pytest.raises(RemoteIndexingPendingError):
-        client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    result = client.archive_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
+    assert result.status == "complete"
 
 
-def test_finish_prepared_verify_is_strict(app_config, logger, tmp_path) -> None:
+def test_finish_prepared_completes_on_listing(app_config, logger, tmp_path) -> None:
+    # Prepared finish also completes on listing+sizes; the strict checksum
+    # check lives in verify_remote_item (used by the runner sweep).
     bundle = _bundle_for(tmp_path)
     fake = FakeUploadItem(bundle.identifier)
     fake.exists = True
@@ -210,9 +215,13 @@ def test_finish_prepared_verify_is_strict(app_config, logger, tmp_path) -> None:
             name=artifact.remote_name, size=artifact.size
         )
     client = _stale_sha_client(app_config, logger, tmp_path, fake)
-    with pytest.raises(UploadVerificationError) as excinfo:
-        client.finish_prepared_bundle(bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"})
-    assert type(excinfo.value) is UploadVerificationError  # exact: not the pending subclass
+    result = client.finish_prepared_bundle(
+        bundle, {"youtube_id": "AbC_-123xyZ", "title": "A title"}
+    )
+    assert result.status == "complete"
+    # ...and the strict remote verifier does reject the stale SHA when run.
+    with pytest.raises(UploadVerificationError):
+        client.verify_remote_item(bundle.identifier, bundle.video_id)
 
 
 def test_indexing_timeout_is_pending_not_failure(app_config, logger) -> None:

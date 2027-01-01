@@ -50,10 +50,12 @@ theplainbagel-<YouTube video ID>
 
 The original case of the YouTube ID is preserved. Each item contains:
 
-- `video-720p-h264.mp4`
 - `video-720p-av1.mp4` (or VP9/VP8 WebM fallback at the same resolution)
-- `video-480p-h264.mp4`
 - `video-480p-av1.mp4` (or VP9/VP8 WebM fallback at the same resolution)
+
+(H.264 renditions were dropped in 2027 to cut bytes ~45%; archive.org
+derives its own H.264 preview/derivative files from these. Items
+uploaded before the change keep their original file sets.)
 - `master-<height>p-<codec>.mp4` or `.webm` — best available source stream
 - `DESCRIPTION.txt` — the complete original YouTube description, byte-for-byte
 - `RIGHTS-AND-ATTRIBUTION.txt`

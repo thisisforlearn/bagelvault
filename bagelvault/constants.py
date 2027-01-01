@@ -15,7 +15,10 @@ DEFAULT_YTDLP_EXTRACTOR_ARGS: Final = ""
 DEFAULT_COLLECTION: Final = "opensource_movies"
 DEFAULT_IDENTIFIER_PREFIX: Final = "theplainbagel"
 
-RENDITION_TARGETS: Final = ((720, "h264"), (720, "av1"), (480, "h264"), (480, "av1"))
+# AV1 renditions only (decided 2027-01-01): H.264 renditions dropped to
+# cut bytes ~45%; archive.org derives its own lower-res H.264 previews
+# from the master/AV1 files. Already-uploaded items are untouched.
+RENDITION_TARGETS: Final = ((720, "av1"), (480, "av1"))
 CODEC_FALLBACKS: Final = {
     "av1": ("av1", "vp9", "vp8"),
     "h264": ("h264",),
@@ -70,9 +73,10 @@ DEFAULT_MAX_ATTEMPTS: Final = 4
 DEFAULT_SESSION_MINUTES: Final = 600
 DEFAULT_MIN_FREE_GB: Final = 12.0
 DEFAULT_UPLOAD_RETRIES: Final = 3
-DEFAULT_UPLOAD_MAX_CONCURRENCY: Final = 8
-DEFAULT_UPLOAD_ITEM_PARALLELISM: Final = 4
-DEFAULT_RUN_DOWNLOAD_LOOKAHEAD: Final = 1
+DEFAULT_UPLOAD_MAX_CONCURRENCY: Final = 16
+DEFAULT_UPLOAD_ITEM_PARALLELISM: Final = 10
+DEFAULT_RUN_DOWNLOAD_LOOKAHEAD: Final = 2
+DEFAULT_DOWNLOAD_WORKERS: Final = 2
 DEFAULT_UPLOAD_RETRIES_SLEEP: Final = 30
 DEFAULT_UPLOAD_TIMEOUT: Final = 1800
 DEFAULT_VERIFY_TIMEOUT: Final = 600

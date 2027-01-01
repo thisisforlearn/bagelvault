@@ -31,6 +31,7 @@ from .errors import (
     ItemCollisionError,
     LockError,
     RemoteIndexingPendingError,
+    UploadVerificationError,
     VideoLiveError,
     VideoUnavailableError,
     VideoUpcomingError,
@@ -212,6 +213,7 @@ class ArchiverRunner:
         self.logger = logger
         self._hf_lock = threading.Lock()  # HfApi calls are serialized across workers
         self._progress: UploadProgress | None = None
+        self._completed_ids: list[str] = []  # this run, for the checksum sweep
         self.youtube = YtDlpClient(config, logger)
         self.builder = BundleBuilder(config, self.youtube, logger)
 
@@ -349,6 +351,7 @@ class ArchiverRunner:
             dashboard_stack.close()
             self._progress = None
             self.youtube.download_progress_hook = None
+            self._verify_sweep(store, client, report)
             self._save_discovery_report(store, report)
             counts = store.counts()
             store.checkpoint()
@@ -529,6 +532,7 @@ class ArchiverRunner:
                     self._requeue_retryable_failure(store, record.video_id)
             dashboard_stack.close()
             self._progress = None
+            self._verify_sweep(store, client, report)
         report.elapsed_seconds = time.monotonic() - started
         return report
 
@@ -670,7 +674,10 @@ class ArchiverRunner:
         lookahead = max(1, self.config.run_download_lookahead)
         futures: dict[int, Future[RunReport]] = {}
 
-        with ThreadPoolExecutor(max_workers=lookahead, thread_name_prefix="bagelvault-dl") as pool:
+        with ThreadPoolExecutor(
+            max_workers=max(1, self.config.download_workers),
+            thread_name_prefix="bagelvault-dl",
+        ) as pool:
 
             def _submit(index: int) -> None:
                 if 0 <= index < len(records) and index not in futures:
@@ -743,6 +750,64 @@ class ArchiverRunner:
                     break
             for pending in futures.values():
                 pending.cancel()
+
+    def _verify_sweep(self, store: StateStore, client, report: RunReport) -> None:
+        """Checksum-verify items completed this run (deferred from the
+        upload path). Definite mismatches downgrade to downloaded for
+        repair on the next run; lag/transient errors stay complete and
+        are left for a later manual `verify`."""
+        ids = list(self._completed_ids)
+        self._completed_ids = []
+        if not ids or client is None:
+            return
+        self.logger.info("Verifying %d completed item(s) (checksum sweep)...", len(ids))
+
+        def _check(video_id: str):
+            identifier = make_item_identifier(self.config, video_id)
+            try:
+                client.verify_remote_item(identifier, video_id)
+                return video_id, None
+            except RemoteIndexingPendingError as exc:
+                return video_id, ("pending", str(exc))
+            except UploadVerificationError as exc:
+                message = str(exc)
+                settling = (
+                    "Could not download remote",
+                    "is not marked complete",
+                    "has no stored manifest hash",
+                    "does not exist",
+                )
+                kind = "pending" if any(s in message for s in settling) else "bad"
+                return video_id, (kind, message)
+            except Exception as exc:  # transient sweep errors never downgrade
+                return video_id, ("pending", str(exc))
+
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="bagelvault-verify") as pool:
+            for video_id, outcome in pool.map(_check, ids):
+                if outcome is None:
+                    continue
+                kind, message = outcome
+                if kind == "bad":
+                    self._safe_set_status(
+                        store,
+                        video_id,
+                        STATUS_DOWNLOADED,
+                        f"Verification sweep failed, will repair: {message}",
+                    )
+                    report.completed = max(0, report.completed - 1)
+                    report.failed += 1
+                    report.errors.append(f"{video_id}: verification sweep: {message}")
+                    self.logger.error(
+                        "Verification sweep failed for %s (queued for repair): %s",
+                        video_id,
+                        message,
+                    )
+                else:
+                    self.logger.warning(
+                        "Verification sweep deferred for %s (still settling): %s",
+                        video_id,
+                        message,
+                    )
 
     def _make_hf_client(self) -> HuggingFaceClient | None:
         if not self.config.huggingface_enabled:
@@ -1422,6 +1487,7 @@ class ArchiverRunner:
                 result = client.archive_bundle(bundle, metadata, force=force)
             store.mark_complete(video_id, identifier)
             self._forget_journal(client, video_id)
+            self._completed_ids.append(video_id)
             self._track_phase(video_id, "done")
             report.completed += 1
             self.logger.info(

@@ -67,23 +67,20 @@ def base_formats() -> list[dict]:
     ]
 
 
-def test_selects_four_renditions_and_master() -> None:
+def test_selects_av1_renditions_and_master() -> None:
+    # Decided 2027-01-01: H.264 renditions dropped (AV1 720p/480p + master).
     plan = build_archive_plan({"id": "abc", "duration": 60, "formats": base_formats()})
     assert [item.slot for item in plan.renditions] == [
-        "720p-h264",
         "720p-av1",
-        "480p-h264",
         "480p-av1",
     ]
     assert [item.filename for item in plan.renditions] == [
-        "video-720p-h264.mp4",
         "video-720p-av1.mp4",
-        "video-480p-h264.mp4",
         "video-480p-av1.mp4",
     ]
     assert plan.master is not None
     assert plan.master.filename == "master-1080p-av1.mp4"
-    assert [item.audio.codec for item in plan.renditions] == ["aac", "aac", "aac", "aac"]
+    assert [item.audio.codec for item in plan.renditions] == ["aac", "aac"]
 
 
 def test_falls_back_to_vp9_and_webm() -> None:
@@ -125,27 +122,25 @@ def test_skips_unavailable_requested_slot_without_transcoding() -> None:
         video("399", "av1", 1920, 1080, "1080p", 2500),
         video("398", "av1", 1280, 720, "720p", 1400),
         video("135", "h264", 854, 480, "480p", 1000),
-        video("397", "av1", 854, 480, "480p", 700),
         audio("140", "aac", "m4a", 128),
     ]
     plan = build_archive_plan({"id": "abc", "duration": 60, "formats": formats})
-    assert "720p-h264" not in {item.slot for item in plan.renditions}
-    assert any("720p-h264" in warning for warning in plan.warnings)
+    assert "480p-av1" not in {item.slot for item in plan.renditions}
+    assert any("480p-av1" in warning for warning in plan.warnings)
 
 
 def test_uses_lower_source_when_slot_is_unused() -> None:
     formats = [
         video("399", "av1", 1920, 1080, "1080p", 2500),
-        video("398", "av1", 1280, 720, "720p", 1400),
         video("397", "av1", 854, 480, "480p", 700),
-        video("134", "h264", 640, 360, "360p", 400),
+        video("394", "av1", 640, 360, "360p", 400),
         audio("140", "aac", "m4a", 128),
     ]
     plan = build_archive_plan({"id": "abc", "duration": 60, "formats": formats})
-    h264 = next(item for item in plan.renditions if item.slot == "720p-h264")
-    assert h264.video.quality_height == 360
-    assert h264.filename == "video-720p-h264-from-360p.mp4"
-    assert h264.fallback_reason is not None
+    av1_720 = next(item for item in plan.renditions if item.slot == "720p-av1")
+    assert av1_720.video.quality_height == 360
+    assert av1_720.filename == "video-720p-av1-from-360p.mp4"
+    assert av1_720.fallback_reason is not None
 
 
 def test_no_audio_is_an_error() -> None:
@@ -166,6 +161,7 @@ def test_no_video_is_an_error() -> None:
 def test_prefers_non_drc_audio() -> None:
     formats = [
         video("136", "h264", 1280, 720, "720p", 2000),
+        video("398", "av1", 1280, 720, "720p", 1400),
         audio("140-drc", "aac", "m4a", 129.53, "medium, DRC"),
         audio("140", "aac", "m4a", 129.529, "medium"),
     ]

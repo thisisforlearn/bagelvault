@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_ARCHIVER_NAME,
     DEFAULT_CLEANUP,
     DEFAULT_COLLECTION,
+    DEFAULT_DOWNLOAD_WORKERS,
     DEFAULT_IDENTIFIER_PREFIX,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MIN_FREE_GB,
@@ -83,6 +84,7 @@ KNOWN_KEYS = frozenset(
         "upload_max_concurrency",
         "upload_item_parallelism",
         "run_download_lookahead",
+        "download_workers",
         "upload_timeout_seconds",
         "verify_timeout_seconds",
         "verify_poll_seconds",
@@ -138,7 +140,8 @@ class AppConfig:
     huggingface_private: bool = False
     upload_max_concurrency: int = 8
     upload_item_parallelism: int = 4
-    run_download_lookahead: int = 1
+    run_download_lookahead: int = 2
+    download_workers: int = 2
 
     @property
     def state_dir(self) -> Path:
@@ -231,8 +234,8 @@ class AppConfig:
                 upload_item_parallelism, int
             ):
                 raise ConfigError("upload_item_parallelism must be an integer")
-            if not 1 <= upload_item_parallelism <= 8:
-                raise ConfigError("upload_item_parallelism must be between 1 and 8")
+            if not 1 <= upload_item_parallelism <= 16:
+                raise ConfigError("upload_item_parallelism must be between 1 and 16")
             changes["upload_item_parallelism"] = upload_item_parallelism
         if run_download_lookahead is not None:
             if isinstance(run_download_lookahead, bool) or not isinstance(
@@ -449,6 +452,9 @@ def load_config(path: Path) -> AppConfig:
         run_download_lookahead=_run_download_lookahead(
             integer("run_download_lookahead", DEFAULT_RUN_DOWNLOAD_LOOKAHEAD, minimum=0)
         ),
+        download_workers=_download_workers(
+            integer("download_workers", DEFAULT_DOWNLOAD_WORKERS, minimum=1)
+        ),
         upload_timeout_seconds=integer(
             "upload_timeout_seconds", DEFAULT_UPLOAD_TIMEOUT, minimum=30
         ),
@@ -475,8 +481,14 @@ def _run_download_lookahead(value: int) -> int:
 
 
 def _upload_item_parallelism(value: int) -> int:
-    if value > 8:
-        raise ConfigError("upload_item_parallelism must be between 1 and 8")
+    if value > 16:
+        raise ConfigError("upload_item_parallelism must be between 1 and 16")
+    return value
+
+
+def _download_workers(value: int) -> int:
+    if value > 4:
+        raise ConfigError("download_workers must be between 1 and 4")
     return value
 
 
