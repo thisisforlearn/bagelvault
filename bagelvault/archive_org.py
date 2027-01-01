@@ -54,6 +54,8 @@ OVERLOAD_MARKERS = (
     "remote disconnected",
     "connection aborted",
     "short term bucket lock",
+    "bucket name is not available",
+    "bucket namespace is shared",
     "read timed out",
     "connectionerror",
     "temporarily unavailable",

@@ -193,10 +193,11 @@ def format_dashboard(
     if rate_mib_s > 0.05 and total_bytes > done_bytes:
         eta_seconds = (total_bytes - done_bytes) / (1024 * 1024) / rate_mib_s
         eta_text = f"  ETA {_format_eta(eta_seconds)}"
+    rate_text = f"{rate_mib_s:.2f}" if rate_mib_s < 1 else f"{rate_mib_s:.1f}"
     header = (
         f"bagelvault upload  items {done_items}/{total_items} done ({pct:.0f}%)  "
         f"files {done_files}/{total_files}  {human_bytes(done_bytes)}/{human_bytes(total_bytes)}  "
-        f"~{rate_mib_s:.1f} MiB/s avg  concurrency {concurrency}{eta_text}"
+        f"~{rate_text} MiB/s avg  concurrency {concurrency}{eta_text}"
     )
     lines = [header[:width]]
     active = [
