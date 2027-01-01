@@ -217,6 +217,77 @@ def test_stable_captured_at_reuses_existing_manifest(app_config, tmp_path) -> No
     assert _stable_captured_at(app_config, "AbC_-123xyZ") == "2026-01-02T03:04:05+00:00"
 
 
+def test_run_pipeline_overlaps_download_with_upload(app_config, tmp_path, monkeypatch) -> None:
+    import threading
+    import time as _time
+    from dataclasses import replace as _replace
+
+    from bagelvault.runner import RunOptions
+
+    app_config = _replace(app_config, permission_acknowledged=True, run_download_lookahead=1)
+    runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
+    store = StateStore(app_config.database_path)
+    store.open()
+    ids = ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]
+    store.upsert_many([DiscoveredVideo(vid, "u", vid) for vid in ids])
+    store.close()
+
+    events: list[tuple] = []
+    lock = threading.Lock()
+
+    def _record(kind, vid):
+        with lock:
+            events.append((kind, vid, _time.monotonic()))
+
+    def _fake_archive_client(*a, **k):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            _upload_limiter=SimpleNamespace(current=lambda: 1),
+            progress_bars=True,
+            file_progress_hook=None,
+            journal_dir=None,
+        )
+
+    def _fake_resilient(
+        store_, client, video_id, report, reuse=False, force=False, deadline=None, hf_client=None
+    ):
+        if client is None:  # pipeline download phase
+            _record("dl-start", video_id)
+            _time.sleep(0.25)
+            store_.set_status(video_id, "downloaded")
+            report.downloaded += 1
+            _record("dl-done", video_id)
+        else:  # upload phase (main thread)
+            _record("ul-start", video_id)
+            _time.sleep(0.05)
+            store_.mark_complete(video_id, f"theplainbagel-{video_id}")
+            report.completed += 1
+            _record("ul-done", video_id)
+
+    monkeypatch.setattr(runner, "_resilient", _fake_resilient)
+    monkeypatch.setattr(runner, "_wait_online", lambda report, deadline=None: True)
+    monkeypatch.setattr(runner, "_remote_complete_resilient", lambda *a, **k: False)
+    monkeypatch.setattr("bagelvault.runner.collection_exists", lambda name: True)
+    monkeypatch.setattr(
+        "bagelvault.runner.load_credentials",
+        lambda required=True: __import__(
+            "bagelvault.config", fromlist=["ArchiveCredentials"]
+        ).ArchiveCredentials("access123", "secret123"),
+    )
+    monkeypatch.setattr("bagelvault.runner.ArchiveOrgClient", _fake_archive_client)
+    monkeypatch.setattr(runner, "_make_hf_client", lambda: None)
+    monkeypatch.setattr(runner, "_pace", lambda report: True)
+    report = runner.run(RunOptions(discover=False, limit=3))
+    assert report.completed == 3
+    assert report.failed == 0
+    # Overlap proof: item 2's download finished before item 2's upload
+    # started, and item 1's upload started before item 2's download ended.
+    idx = {(k, v): i for i, (k, v, _t) in enumerate(events)}
+    assert idx[("ul-start", "AAAAAAAAAAA")] < idx[("dl-done", "BBBBBBBBBBB")]
+    assert idx[("dl-done", "BBBBBBBBBBB")] < idx[("ul-start", "BBBBBBBBBBB")]
+
+
 def test_blocked_video_refunds_attempt_and_is_not_failed(app_config, tmp_path, monkeypatch) -> None:
     runner = ArchiverRunner(app_config, __import__("logging").getLogger("test"))
     store = _prepared_store(tmp_path)

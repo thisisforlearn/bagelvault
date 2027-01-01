@@ -56,6 +56,10 @@ upload_max_concurrency = 8
 # Items uploaded in parallel by `upload` (each still bounded globally by
 # upload_max_concurrency concurrent files). 1 = fully sequential.
 upload_item_parallelism = 4
+# run() pipeline: keep downloading/building this many upcoming items
+# while the current one uploads (uses spare download bandwidth; disk
+# holds at most ~2 items at once). 0 = old fully-sequential run.
+run_download_lookahead = 1
 upload_timeout_seconds = 1800
 verify_timeout_seconds = 600
 verify_poll_seconds = 20

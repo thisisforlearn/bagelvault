@@ -9,7 +9,7 @@ import math
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +41,7 @@ from .huggingface import HuggingFaceClient
 from .metadata import make_item_identifier
 from .net import check_hosts, is_online, keep_awake, progress, wait_for_internet
 from .state import (
+    STATUS_COMPLETE,
     STATUS_DOWNLOADED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
@@ -299,47 +300,52 @@ class ArchiverRunner:
             dashboard_stack.enter_context(
                 upload_dashboard(tracker, self.logger, lambda: client._upload_limiter.current())
             )
-            for number, record in enumerate(records, 1):
-                if self._pause_requested():
-                    report.paused = True
-                    self.logger.warning("Pause marker found; stopping after current item")
-                    break
-                if time.monotonic() >= deadline:
-                    report.session_exhausted = True
-                    self.logger.warning("Session time budget exhausted")
-                    break
-                if not self._wait_online(report, deadline):
-                    break
-                if self._remote_complete_resilient(
-                    client, record, options.reconcile, store, report, deadline
-                ):
-                    self._progress_tick("Batch (run)", number, len(records))
-                    continue
-                free_gib = disk_free_gib(self.config.downloads_dir)
-                if free_gib < self.config.min_free_gb:
-                    report.disk_low = True
-                    self.logger.error(
-                        "Only %.1f GiB free; stopping before starting %s",
-                        free_gib,
-                        record.video_id,
-                    )
-                    break
-                report.processed += 1
-                self._resilient(
-                    store,
-                    client,
-                    record.video_id,
-                    report,
-                    options.reuse_cached_info,
-                    options.force,
-                    deadline,
-                    hf_client=hf_client,
+            if self.config.run_download_lookahead > 0:
+                self._run_pipeline_loop(
+                    store, client, hf_client, records, report, options, deadline
                 )
-                self._progress_tick("Batch (run)", number, len(records))
-                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
-                    break
-                if number < len(records) and not self._pace(report):
-                    break
+            else:
+                for number, record in enumerate(records, 1):
+                    if self._pause_requested():
+                        report.paused = True
+                        self.logger.warning("Pause marker found; stopping after current item")
+                        break
+                    if time.monotonic() >= deadline:
+                        report.session_exhausted = True
+                        self.logger.warning("Session time budget exhausted")
+                        break
+                    if not self._wait_online(report, deadline):
+                        break
+                    if self._remote_complete_resilient(
+                        client, record, options.reconcile, store, report, deadline
+                    ):
+                        self._progress_tick("Batch (run)", number, len(records))
+                        continue
+                    free_gib = disk_free_gib(self.config.downloads_dir)
+                    if free_gib < self.config.min_free_gb:
+                        report.disk_low = True
+                        self.logger.error(
+                            "Only %.1f GiB free; stopping before starting %s",
+                            free_gib,
+                            record.video_id,
+                        )
+                        break
+                    report.processed += 1
+                    self._resilient(
+                        store,
+                        client,
+                        record.video_id,
+                        report,
+                        options.reuse_cached_info,
+                        options.force,
+                        deadline,
+                        hf_client=hf_client,
+                    )
+                    self._progress_tick("Batch (run)", number, len(records))
+                    if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                        break
+                    if number < len(records) and not self._pace(report):
+                        break
             dashboard_stack.close()
             self._progress = None
             self.youtube.download_progress_hook = None
@@ -610,6 +616,133 @@ class ArchiverRunner:
                     for other in futures:
                         other.cancel()
                     break
+
+    def _download_one(self, store: StateStore, record, deadline: float | None) -> RunReport:
+        """Download+build one item (pipeline worker; client=None path)."""
+        local = RunReport()
+        try:
+            current = store.get(record.video_id)
+            if current is not None and current.status == STATUS_COMPLETE:
+                return local
+            if self._pause_requested():
+                local.paused = True
+                return local
+            if deadline is not None and time.monotonic() >= deadline:
+                local.session_exhausted = True
+                return local
+            if disk_free_gib(self.config.downloads_dir) < self.config.min_free_gb:
+                local.disk_low = True
+                self.logger.error(
+                    "Disk is low; stopping pipeline downloads (upload what you have, then continue)"
+                )
+                return local
+            self._resilient(store, None, record.video_id, local, False, False, deadline)
+        except Exception as exc:  # defensive: worker errors merge as failures
+            local.failed += 1
+            local.errors.append(f"{record.video_id}: {exc}")
+            self.logger.exception("Pipeline download of %s failed unexpectedly", record.video_id)
+        return local
+
+    @staticmethod
+    def _merge_download_report(report: RunReport, local: RunReport) -> None:
+        # downloaded/processed/completed are counted by the upload phase;
+        # failures and session flags merge from the download phase.
+        for name in ("failed", "live", "upcoming", "unavailable"):
+            setattr(report, name, getattr(report, name) + getattr(local, name))
+        report.errors.extend(local.errors)
+        report.paused = report.paused or local.paused
+        report.blocked = report.blocked or local.blocked
+        report.overloaded = report.overloaded or local.overloaded
+        report.session_exhausted = report.session_exhausted or local.session_exhausted
+        report.disk_low = report.disk_low or local.disk_low
+
+    def _run_pipeline_loop(
+        self, store, client, hf_client, records, report, options, deadline
+    ) -> None:
+        """Download/build upcoming items while the current one uploads.
+
+        Downstream (YouTube) and upstream (archive.org) bandwidth are
+        independent, so overlapping them is nearly free throughput.
+        Bounded by run_download_lookahead: at most ~2 items' files on
+        disk at once, and downloaded sources are deleted after upload
+        exactly as in sequential mode (no extra SSD writes).
+        """
+        lookahead = max(1, self.config.run_download_lookahead)
+        futures: dict[int, Future[RunReport]] = {}
+
+        with ThreadPoolExecutor(max_workers=lookahead, thread_name_prefix="bagelvault-dl") as pool:
+
+            def _submit(index: int) -> None:
+                if 0 <= index < len(records) and index not in futures:
+                    futures[index] = pool.submit(
+                        self._download_one, store, records[index], deadline
+                    )
+
+            for index, record in enumerate(records):
+                number = index + 1
+                if self._pause_requested():
+                    report.paused = True
+                    self.logger.warning("Pause marker found; stopping after current item")
+                    break
+                if time.monotonic() >= deadline:
+                    report.session_exhausted = True
+                    self.logger.warning("Session time budget exhausted")
+                    break
+                if not self._wait_online(report, deadline):
+                    break
+                if self._remote_complete_resilient(
+                    client, record, options.reconcile, store, report, deadline
+                ):
+                    pending = futures.pop(index, None)
+                    if pending is not None:
+                        pending.cancel()
+                    self._progress_tick("Batch (run)", number, len(records))
+                    continue
+                free_gib = disk_free_gib(self.config.downloads_dir)
+                if free_gib < self.config.min_free_gb:
+                    report.disk_low = True
+                    self.logger.error(
+                        "Only %.1f GiB free; stopping before starting %s",
+                        free_gib,
+                        record.video_id,
+                    )
+                    break
+                _submit(index)
+                local = futures.pop(index).result()
+                self._merge_download_report(report, local)
+                skip_upload = bool(
+                    local.blocked
+                    or local.overloaded
+                    or local.failed
+                    or local.live
+                    or local.upcoming
+                    or local.unavailable
+                    or local.disk_low
+                )
+                if not skip_upload:
+                    for ahead in range(index + 1, min(len(records), index + 1 + lookahead)):
+                        _submit(ahead)
+                    self.logger.info("Download %d/%d ready; uploading", number, len(records))
+                    report.processed += 1
+                    self._resilient(
+                        store,
+                        client,
+                        record.video_id,
+                        report,
+                        True,
+                        options.force,
+                        deadline,
+                        hf_client=hf_client,
+                    )
+                self._progress_tick("Batch (run)", number, len(records))
+                if self._stop_if_blocked(report) or self._stop_if_overloaded(report):
+                    break
+                if report.disk_low:
+                    break
+                if number < len(records) and not self._pace(report):
+                    break
+            for pending in futures.values():
+                pending.cancel()
 
     def _make_hf_client(self) -> HuggingFaceClient | None:
         if not self.config.huggingface_enabled:
@@ -905,6 +1038,9 @@ class ArchiverRunner:
         self, store: StateStore, video_id: str, status: str, error=None, item_id: str | None = None
     ) -> None:
         try:
+            current = store.get(video_id)
+            if current is not None and current.status == STATUS_COMPLETE:
+                return  # never overwrite a completed record (pipeline races)
             store.set_status(video_id, status, error=error, item_id=item_id)
         except Exception:
             self.logger.exception("Could not update state for %s to %s", video_id, status)
@@ -1177,6 +1313,8 @@ class ArchiverRunner:
     ) -> None:
         prior = store.get(video_id)
         prior_status = prior.status if prior else STATUS_PENDING
+        if prior_status == STATUS_COMPLETE:
+            return  # pipelined download racing a remote-complete mark: never resurrect
         self._track_phase(video_id, "building")
         store.start_attempt(video_id)
         identifier = make_item_identifier(self.config, video_id)
@@ -1373,15 +1511,7 @@ class ArchiverRunner:
             raise
         except Exception as exc:
             self._track_phase(video_id, "failed")
-            try:
-                store.set_status(
-                    video_id,
-                    STATUS_FAILED,
-                    error=str(exc),
-                    item_id=item_id,
-                )
-            except Exception:
-                self.logger.exception("Could not mark %s failed", video_id)
+            self._safe_set_status(store, video_id, STATUS_FAILED, str(exc), item_id)
             report.failed += 1
             report.errors.append(f"{video_id}: {exc}")
             if isinstance(exc, ArchiverError):

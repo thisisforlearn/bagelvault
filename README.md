@@ -380,6 +380,11 @@ needed). `upload` sends everything waiting. `run` does download + upload
 together. All three accept `--batch N` (alias `--limit N`; pass only one) and
 `--only-id`; with no flag, `run` and `download` default to a batch of 10 and
 stop cleanly afterwards (`upload` defaults to everything waiting).
+`run` pipelines by default (`run_download_lookahead = 1`): the next
+item downloads/builds while the current one uploads, using otherwise
+idle download bandwidth — bounded so at most ~2 items are on disk at
+once, with sources deleted after upload as usual (no extra SSD wear
+beyond the files themselves). Set it to `0` for the old sequential run.
 Downloads stop when free disk (on the `videos/` drive) drops below
 `min_free_gb`; upload, then continue. Local files are deleted after a
 successful upload when `cleanup_after_upload = true` (the default).

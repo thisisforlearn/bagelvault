@@ -23,6 +23,7 @@ from .constants import (
     DEFAULT_IDENTIFIER_PREFIX,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MIN_FREE_GB,
+    DEFAULT_RUN_DOWNLOAD_LOOKAHEAD,
     DEFAULT_SESSION_MINUTES,
     DEFAULT_SUB_LANGS,
     DEFAULT_UPLOAD_ITEM_PARALLELISM,
@@ -81,6 +82,7 @@ KNOWN_KEYS = frozenset(
         "upload_retries_sleep",
         "upload_max_concurrency",
         "upload_item_parallelism",
+        "run_download_lookahead",
         "upload_timeout_seconds",
         "verify_timeout_seconds",
         "verify_poll_seconds",
@@ -136,6 +138,7 @@ class AppConfig:
     huggingface_private: bool = False
     upload_max_concurrency: int = 8
     upload_item_parallelism: int = 4
+    run_download_lookahead: int = 1
 
     @property
     def state_dir(self) -> Path:
@@ -178,6 +181,7 @@ class AppConfig:
         huggingface_repo_id: str | None = None,
         huggingface_private: bool | None = None,
         upload_item_parallelism: int | None = None,
+        run_download_lookahead: int | None = None,
         permission_acknowledged: bool | None = None,
         cleanup_after_upload: bool | None = None,
         session_minutes: int | None = None,
@@ -230,6 +234,14 @@ class AppConfig:
             if not 1 <= upload_item_parallelism <= 8:
                 raise ConfigError("upload_item_parallelism must be between 1 and 8")
             changes["upload_item_parallelism"] = upload_item_parallelism
+        if run_download_lookahead is not None:
+            if isinstance(run_download_lookahead, bool) or not isinstance(
+                run_download_lookahead, int
+            ):
+                raise ConfigError("run_download_lookahead must be an integer")
+            if not 0 <= run_download_lookahead <= 4:
+                raise ConfigError("run_download_lookahead must be between 0 and 4")
+            changes["run_download_lookahead"] = run_download_lookahead
         if permission_acknowledged is not None:
             changes["permission_acknowledged"] = permission_acknowledged
         if cleanup_after_upload is not None:
@@ -434,6 +446,9 @@ def load_config(path: Path) -> AppConfig:
         upload_item_parallelism=_upload_item_parallelism(
             integer("upload_item_parallelism", DEFAULT_UPLOAD_ITEM_PARALLELISM, minimum=1)
         ),
+        run_download_lookahead=_run_download_lookahead(
+            integer("run_download_lookahead", DEFAULT_RUN_DOWNLOAD_LOOKAHEAD, minimum=0)
+        ),
         upload_timeout_seconds=integer(
             "upload_timeout_seconds", DEFAULT_UPLOAD_TIMEOUT, minimum=30
         ),
@@ -451,6 +466,12 @@ def load_config(path: Path) -> AppConfig:
         huggingface_private=boolean("huggingface_private", False),
     )
     return config
+
+
+def _run_download_lookahead(value: int) -> int:
+    if value > 4:
+        raise ConfigError("run_download_lookahead must be between 0 and 4")
+    return value
 
 
 def _upload_item_parallelism(value: int) -> int:

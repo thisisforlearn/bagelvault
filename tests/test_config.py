@@ -185,6 +185,19 @@ def test_upload_item_parallelism_bounds(tmp_path) -> None:
         config.with_overrides(upload_item_parallelism=0)
 
 
+def test_run_download_lookahead_bounds(tmp_path) -> None:
+    config = load_config(ROOT / "config.toml")
+    assert config.run_download_lookahead == 1
+    with pytest.raises(ConfigError, match="run_download_lookahead"):
+        config.with_overrides(run_download_lookahead=5)
+    source = (ROOT / "config.toml").read_text(encoding="utf-8")
+    source = source.replace("run_download_lookahead = 1", "run_download_lookahead = 9")
+    path = tmp_path / "config.toml"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(ConfigError, match="run_download_lookahead"):
+        load_config(path)
+
+
 def test_credentials_from_env(monkeypatch) -> None:
     monkeypatch.setenv("IA_ACCESS_KEY", "access123")
     monkeypatch.setenv("IA_SECRET_KEY", "secret123")
