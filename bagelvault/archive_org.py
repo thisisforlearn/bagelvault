@@ -169,6 +169,7 @@ class ArchiveOrgClient:
         self._upload_inflight = 0
         self._inflight_since: dict[tuple[str, str], float] = {}
         self._inflight_alarmed: set[tuple[str, str]] = set()
+        self._last_congestion_cut = 0.0
         # Optional dashboard hook: fn(event, video_id, filename, size).
         self.file_progress_hook: Callable[[str, str, str, int], None] | None = None
         # Persistent sent-files journal (set by the runner): survives
@@ -178,7 +179,10 @@ class ArchiveOrgClient:
         self._journal_lock = threading.Lock()
 
     def _check_inflight_alarms_locked(self) -> None:
-        """Caller must hold _upload_gate. Logs once per stuck file."""
+        """Caller must hold _upload_gate. Logs once per stuck file, and
+        halves concurrency when large files have been crawling in flight
+        for >10 minutes with no completion signal (latency congestion
+        that error-based AIMD cannot see)."""
         now = time.monotonic()
         for key, started in list(self._inflight_since.items()):
             if key in self._inflight_alarmed:
@@ -191,6 +195,17 @@ class ArchiveOrgClient:
                     key[1],
                     key[0],
                 )
+        if (
+            self._upload_limiter.current() > 1
+            and now - self._last_congestion_cut > 300
+            and any(now - started > 600 for started in self._inflight_since.values())
+        ):
+            self._last_congestion_cut = now
+            self._upload_limiter.on_overload()
+            self.logger.warning(
+                "Files crawling in flight over 10 minutes; reducing upload concurrency to %d",
+                self._upload_limiter.current(),
+            )
 
     # Journal entries expire: a journaled file that still is not in the
     # remote listing after this age is assumed lost and re-sent (a fresh
@@ -547,6 +562,7 @@ class ArchiveOrgClient:
                     self._upload_inflight -= 1
                     self._inflight_since.pop(inflight_key, None)
                     self._inflight_alarmed.discard(inflight_key)
+                    self._check_inflight_alarms_locked()
                     self._upload_gate.notify_all()
 
         ordered = sorted(pending, key=lambda a: a.size, reverse=True)

@@ -146,6 +146,20 @@ def test_parallel_mode_disables_library_progress_bars(app_config, logger, tmp_pa
     assert captured.get("verbose") is False
 
 
+def test_congestion_cut_for_long_inflight(app_config, logger) -> None:
+    import time as _time
+
+    client = ArchiveOrgClient(app_config, ArchiveCredentials("access123", "secret123"), logger)
+    client._upload_limiter._value = 8.0
+    client._inflight_since[("theplainbagel-x", "big.mp4")] = _time.monotonic() - 700
+    with client._upload_gate:
+        client._check_inflight_alarms_locked()
+    assert client._upload_limiter.current() == 4  # halved once
+    with client._upload_gate:
+        client._check_inflight_alarms_locked()
+    assert client._upload_limiter.current() == 4  # no repeated cut within window
+
+
 def test_adaptive_limiter_aimd() -> None:
     limiter = AdaptiveLimiter(max_concurrency=8)
     assert limiter.current() == 2  # cautious start

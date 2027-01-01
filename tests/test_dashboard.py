@@ -86,6 +86,33 @@ def test_renderer_skips_unchanged_frames(monkeypatch) -> None:
     assert tty.text.count("\033[10A") == 2  # changed state redraws from block top
 
 
+def test_current_file_elapsed_shown(monkeypatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("bagelvault.dashboard.time.monotonic", lambda: now[0])
+    tracker = UploadProgress()
+    tracker.register_files("AbC_-123xyZ", {"master.mp4": 100})
+    tracker.on_event("file_start", "AbC_-123xyZ", "master.mp4", 100)
+    now[0] += 754  # 12m34s later, still in flight
+    (item,) = tracker.snapshot()
+    assert item.current == ("master.mp4 · 12m in flight",)
+
+
+def test_format_includes_eta_when_rate_known() -> None:
+    from bagelvault.dashboard import ItemSnapshot
+
+    snap = ItemSnapshot(
+        video_id="AbC_-123xyZ",
+        phase="done",
+        total_files=2,
+        total_bytes=200 * 1024 * 1024,
+        done_count=1,
+        done_bytes=100 * 1024 * 1024,
+        current=(),
+    )
+    lines = format_dashboard([snap], rate_mib_s=10.0, concurrency=4, width=200)
+    assert "ETA 10s" in lines[0]  # 100 MiB remaining at 10 MiB/s
+
+
 def test_format_dashboard_lines() -> None:
     tracker = UploadProgress()
     tracker.register("AbC_-123xyZ")

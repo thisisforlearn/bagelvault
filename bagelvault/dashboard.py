@@ -16,7 +16,6 @@ import shutil
 import sys
 import threading
 import time
-from collections import deque
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -35,6 +34,7 @@ class _ItemProgress:
     sent_files: set[str] = field(default_factory=set)
     download_pct: float = 0.0
     download_file: str = ""
+    current_since: dict[str, float] = field(default_factory=dict)
 
     @property
     def done_bytes(self) -> int:
@@ -109,6 +109,7 @@ class UploadProgress:
                 item._sizes[filename] = size
             if event == "file_start" and filename:
                 item.current_files.add(filename)
+                item.current_since[filename] = time.monotonic()
                 if item.phase in ("queued", "building"):
                     item.phase = "uploading"
             elif event == "file_sent":
@@ -117,6 +118,7 @@ class UploadProgress:
                     self._sent_bytes += size
             elif event == "file_done" and filename:
                 item.current_files.discard(filename)
+                item.current_since.pop(filename, None)
                 if filename not in item.sent_files and filename not in item.done_files:
                     self._sent_bytes += size  # landed/previous-pass files: completed work
                 item.done_files.add(filename)
@@ -138,20 +140,39 @@ class UploadProgress:
 
     def snapshot(self) -> list[ItemSnapshot]:
         with self._lock:
-            return [
-                ItemSnapshot(
-                    video_id=item.video_id,
-                    phase=item.phase,
-                    total_files=item.total_files,
-                    total_bytes=item.total_bytes,
-                    done_count=len(item.done_files),
-                    done_bytes=item.done_bytes,
-                    current=tuple(sorted(item.current_files)),
-                    download_pct=item.download_pct,
-                    download_file=item.download_file,
+            now = time.monotonic()
+            result = []
+            for item in self._items.values():
+                current = []
+                for name in sorted(item.current_files):
+                    started = item.current_since.get(name)
+                    if started is not None and now - started >= 60:
+                        current.append(f"{name} · {int(now - started) // 60}m in flight")
+                    else:
+                        current.append(name)
+                result.append(
+                    ItemSnapshot(
+                        video_id=item.video_id,
+                        phase=item.phase,
+                        total_files=item.total_files,
+                        total_bytes=item.total_bytes,
+                        done_count=len(item.done_files),
+                        done_bytes=item.done_bytes,
+                        current=tuple(current),
+                        download_pct=item.download_pct,
+                        download_file=item.download_file,
+                    )
                 )
-                for item in self._items.values()
-            ]
+            return result
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    total_minutes = int(seconds // 60)
+    if total_minutes < 60:
+        return f"{total_minutes}m"
+    return f"{total_minutes // 60}h {total_minutes % 60:02d}m"
 
 
 def format_dashboard(
@@ -168,10 +189,14 @@ def format_dashboard(
     total_bytes = sum(i.total_bytes for i in items)
     done_bytes = sum(i.done_bytes for i in items)
     pct = (done_bytes / total_bytes * 100) if total_bytes else 0.0
+    eta_text = ""
+    if rate_mib_s > 0.05 and total_bytes > done_bytes:
+        eta_seconds = (total_bytes - done_bytes) / (1024 * 1024) / rate_mib_s
+        eta_text = f"  ETA {_format_eta(eta_seconds)}"
     header = (
         f"bagelvault upload  items {done_items}/{total_items} done ({pct:.0f}%)  "
         f"files {done_files}/{total_files}  {human_bytes(done_bytes)}/{human_bytes(total_bytes)}  "
-        f"~{rate_mib_s:.1f} MiB/s  concurrency {concurrency}"
+        f"~{rate_mib_s:.1f} MiB/s avg  concurrency {concurrency}{eta_text}"
     )
     lines = [header[:width]]
     active = [
@@ -244,20 +269,18 @@ class _Renderer(threading.Thread):
         self._concurrency_fn = concurrency_fn
         self._tty = tty
         self._stop_event = threading.Event()
-        self._samples: deque[tuple[float, int]] = deque(maxlen=40)
+        self._started_at = time.monotonic()
         self._lines_drawn = 0
         self._last_signature: tuple[str, ...] | None = None
 
     def _rate(self) -> float:
-        now = time.monotonic()
-        sent = self._tracker.sent_bytes()
-        self._samples.append((now, sent))
-        if len(self._samples) < 2:
+        # Cumulative average since dashboard start: file completions are
+        # bursty (a 200 MiB file lands all at once), so a short sliding
+        # window reads 0.0 most of the time while big files transfer.
+        elapsed = time.monotonic() - self._started_at
+        if elapsed < 5:
             return 0.0
-        t0, b0 = self._samples[0]
-        if now - t0 <= 0:
-            return 0.0
-        return max(0.0, (sent - b0) / (now - t0)) / (1024 * 1024)
+        return self._tracker.sent_bytes() / elapsed / (1024 * 1024)
 
     def _render_once(self) -> None:
         width = shutil.get_terminal_size((100, 20)).columns if self._tty else 100
