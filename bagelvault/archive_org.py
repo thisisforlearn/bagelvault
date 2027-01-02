@@ -15,10 +15,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
 import requests
+import requests.adapters
 
 from .artifacts import ArchiveBundle
 from .config import AppConfig, ArchiveCredentials
@@ -62,6 +64,7 @@ OVERLOAD_MARKERS = (
     "bad gateway",
     "gateway timeout",
     "internal error. please try again",
+    "upload deadline exceeded",
 )
 
 ARCHIVE_OVERLOADED_HELP = (
@@ -78,6 +81,51 @@ def is_archive_overloaded(text: object) -> bool:
 
 class _UploadCancelled(Exception):
     """Internal: task was cancelled before starting (peer failure)."""
+
+
+class _DeadlineReader:
+    """File wrapper enforcing a total upload deadline and reporting bytes sent.
+
+    Raises TimeoutError once the deadline passes, which aborts the PUT
+    (a trickling server that keeps each read-gap tiny can otherwise hold
+    a file forever — read timeouts alone never fire in that case).
+    """
+
+    def __init__(self, handle, deadline_seconds: float, on_progress=None):
+        self._handle = handle
+        self._deadline = deadline_seconds
+        self._on_progress = on_progress
+        self._started = time.monotonic()
+        self.sent = 0
+        self.timed_out = False
+
+    def read(self, size: int = -1) -> bytes:
+        if time.monotonic() - self._started > self._deadline:
+            self.timed_out = True
+            raise TimeoutError("upload deadline exceeded")
+        chunk = self._handle.read(size)
+        if chunk:
+            self.sent += len(chunk)
+            if self._on_progress is not None:
+                self._on_progress(self.sent)
+        return chunk
+
+    def fileno(self):
+        return self._handle.fileno()
+
+    def tell(self) -> int:
+        return self._handle.tell()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        position = self._handle.seek(offset, whence)
+        self.sent = self._handle.tell()
+        return position
+
+    def readable(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        self._handle.close()
 
 
 class AdaptiveLimiter:
@@ -179,6 +227,10 @@ class ArchiveOrgClient:
         # merely because its listing still lags.
         self.journal_dir: Path | None = None
         self._journal_lock = threading.Lock()
+        # Direct S3 PUT path (runner enables it): bypasses the library's
+        # process-global send lock that serializes parallel uploads.
+        self.use_direct_put = False
+        self._tls = threading.local()
 
     def _check_inflight_alarms_locked(self) -> None:
         """Caller must hold _upload_gate. Logs once per stuck file, and
@@ -412,6 +464,10 @@ class ArchiveOrgClient:
                 f"for {bundle.identifier}; refusing to mark a partial upload complete"
             )
 
+        if self.use_direct_put and uploaded_files:
+            # Direct PUTs create the bucket without our metadata; set it
+            # now that files exist so ownership checks can pass.
+            self._ensure_item_created(bundle.identifier, upload_metadata)
         item = self._wait_for_owned_item(bundle.identifier, bundle.video_id)
         # Short grace only: if the listing hasn't caught up, park as
         # prepared (RemoteIndexingPendingError) and let the caller move on
@@ -606,6 +662,112 @@ class ArchiveOrgClient:
             raise first_error
         return done
 
+    def _put_status(self, item, bundle, artifact, upload_metadata) -> int:
+        """Send one file; returns HTTP status. Direct S3 PUT when enabled
+        (bypasses the library's process-global send lock that serializes
+        all parallel uploads), legacy library upload otherwise."""
+        if self.use_direct_put:
+            return self._direct_put(bundle, artifact)
+        uploaded = item.upload(
+            [str(artifact.path)],
+            metadata=dict(upload_metadata),  # per-call copy: waves run in threads
+            access_key=self.credentials.access_key,
+            secret_key=self.credentials.secret_key,
+            checksum=True,
+            verify=True,
+            queue_derive=False,
+            verbose=bool(
+                sys.stderr
+                and sys.stderr.isatty()
+                and self.progress_bars
+                and self.config.upload_max_concurrency <= 1
+            ),
+            retries=0,
+            retries_sleep=self.config.upload_retries_sleep,
+            # Read-gap timeout: abort when zero bytes flow for 300s.
+            request_kwargs={
+                "timeout": (30, 300)
+                if self.config.upload_timeout_seconds >= 300
+                else self.config.upload_timeout_seconds
+            },
+        )
+        for response in uploaded:
+            return getattr(response, "status_code", 200)
+        return 0
+
+    def _thread_session(self) -> requests.Session:
+        session = getattr(self._tls, "session", None)
+        if session is None:
+            session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4)
+            session.mount("https://", adapter)
+            self._tls.session = session
+        return session
+
+    def _direct_put(self, bundle, artifact) -> int:
+        """Stream one file straight to IA S3 with a hard total deadline
+        and byte-progress reporting. Metadata is set later via the
+        library (finalize path), so PUT headers stay minimal."""
+        url = (
+            f"https://s3.us.archive.org/{bundle.identifier}/{quote(artifact.remote_name, safe='')}"
+        )
+        size_mib = artifact.size / (1024 * 1024)
+        deadline_s = max(600.0, min(3600.0, size_mib * 10))  # floor 0.1 MiB/s
+        headers = {
+            "Authorization": (f"LOW {self.credentials.access_key}:{self.credentials.secret_key}"),
+            "x-amz-auto-make-bucket": "1",
+            "x-archive-queue-derive": "0",
+            "Content-Length": str(artifact.size),
+        }
+
+        def _progress(sent: int) -> None:
+            if self.file_progress_hook is not None:
+                with contextlib.suppress(Exception):
+                    self.file_progress_hook(
+                        "file_progress", bundle.video_id, artifact.remote_name, sent
+                    )
+
+        with open(artifact.path, "rb") as handle:
+            reader = _DeadlineReader(handle, deadline_s, _progress)
+            try:
+                response = self._thread_session().put(
+                    url, data=reader, headers=headers, timeout=(30, 300)
+                )
+            except Exception:
+                if reader.timed_out:
+                    raise ArchiveOverloadedError(
+                        f"{ARCHIVE_OVERLOADED_HELP} upload deadline exceeded for "
+                        f"{artifact.remote_name} to {bundle.identifier} "
+                        f"after {deadline_s:.0f}s ({reader.sent} bytes sent)"
+                    ) from None
+                raise
+        if response.status_code in (200, 201):
+            return response.status_code
+        detail = (response.text or "")[:500]
+        message = f"HTTP {response.status_code} uploading {artifact.remote_name}: {detail}"
+        if response.status_code in (429, 500, 502, 503, 504) or is_archive_overloaded(message):
+            raise ArchiveOverloadedError(
+                f"{ARCHIVE_OVERLOADED_HELP} archive.org upload of "
+                f"{artifact.remote_name} to {bundle.identifier} was rate-limited: {message}"
+            )
+        raise UploadError(message)
+
+    def _ensure_item_created(self, identifier: str, upload_metadata) -> None:
+        """For direct-PUT items: wait until the bucket exists, then set
+        our metadata (PUTs alone create it with defaults)."""
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            item = self._get_item(
+                identifier,
+                config=self._ia_config,
+                request_kwargs={"timeout": DEFAULT_REQUEST_TIMEOUT},
+            )
+            if item.exists:
+                self._modify_metadata(item, upload_metadata)
+                return
+            time.sleep(self.config.verify_poll_seconds)
+        # Fall through: _wait_for_owned_item will surface the timeout.
+
     def _upload_one_file(self, item, bundle, artifact, upload_metadata) -> int:
         """Upload one file with the library's blind retries OFF.
 
@@ -649,33 +811,9 @@ class ArchiveOrgClient:
             responses: list[Any] = []
             error: Exception | None = None
             try:
-                uploaded = item.upload(
-                    [str(artifact.path)],
-                    metadata=dict(upload_metadata),  # per-call copy: waves run in threads
-                    access_key=self.credentials.access_key,
-                    secret_key=self.credentials.secret_key,
-                    checksum=True,
-                    verify=True,
-                    queue_derive=False,
-                    verbose=bool(
-                        sys.stderr
-                        and sys.stderr.isatty()
-                        and self.progress_bars
-                        and self.config.upload_max_concurrency <= 1
-                    ),
-                    retries=0,
-                    retries_sleep=self.config.upload_retries_sleep,
-                    # Read-gap timeout: abort when zero bytes flow for
-                    # 300s (stall), instead of a trickling PUT hanging
-                    # indefinitely under a per-read 1800s timeout.
-                    request_kwargs={
-                        "timeout": (30, 300)
-                        if self.config.upload_timeout_seconds >= 300
-                        else self.config.upload_timeout_seconds
-                    },
-                )
-                responses = list(uploaded)
-            except Exception as exc:  # library raises assorted IAError types
+                status = self._put_status(item, bundle, artifact, upload_metadata)
+                responses = [SimpleNamespace(status_code=status)]
+            except Exception as exc:  # library/transport raise assorted types
                 error = exc
             if error is None and any(
                 getattr(response, "status_code", 200) in (200, 201) for response in responses

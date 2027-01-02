@@ -35,6 +35,7 @@ class _ItemProgress:
     download_pct: float = 0.0
     download_file: str = ""
     current_since: dict[str, float] = field(default_factory=dict)
+    current_bytes: dict[str, int] = field(default_factory=dict)
 
     @property
     def done_bytes(self) -> int:
@@ -112,10 +113,19 @@ class UploadProgress:
                 item.current_since[filename] = time.monotonic()
                 if item.phase in ("queued", "building"):
                     item.phase = "uploading"
+            elif event == "file_progress" and filename:
+                item.current_files.add(filename)
+                item.current_since.setdefault(filename, time.monotonic())
+                previous = item.current_bytes.get(filename, 0)
+                if size > previous:
+                    self._sent_bytes += size - previous
+                    item.current_bytes[filename] = size
             elif event == "file_sent":
                 if filename not in item.sent_files:
                     item.sent_files.add(filename)
-                    self._sent_bytes += size
+                    already = item.current_bytes.get(filename, 0)
+                    if size > already:
+                        self._sent_bytes += size - already
             elif event == "file_done" and filename:
                 item.current_files.discard(filename)
                 item.current_since.pop(filename, None)
@@ -146,8 +156,12 @@ class UploadProgress:
                 current = []
                 for name in sorted(item.current_files):
                     started = item.current_since.get(name)
-                    if started is not None and now - started >= 60:
-                        current.append(f"{name} · {int(now - started) // 60}m in flight")
+                    sent = item.current_bytes.get(name, 0)
+                    elapsed = int(now - started) if started is not None else 0
+                    if sent:
+                        current.append(f"{name} · {sent / 1048576:.0f}MiB sent · {elapsed // 60}m")
+                    elif started is not None and elapsed >= 60:
+                        current.append(f"{name} · {elapsed // 60}m in flight")
                     else:
                         current.append(name)
                 result.append(

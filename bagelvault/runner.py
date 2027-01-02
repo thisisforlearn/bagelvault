@@ -235,6 +235,7 @@ class ArchiverRunner:
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
         client.journal_dir = self.config.state_dir / "upload-journal"
+        client.use_direct_put = True
         client.progress_bars = self.config.upload_max_concurrency <= 1
         hf_client = None  # HF is separate-only via the upload-hf command
         self._defer_cleanup = True  # locals deleted only after the checksum sweep
@@ -465,6 +466,7 @@ class ArchiverRunner:
         assert credentials is not None
         client = ArchiveOrgClient(self.config, credentials, self.logger)
         client.journal_dir = self.config.state_dir / "upload-journal"
+        client.use_direct_put = True
         hf_client = None  # HF is separate-only via the upload-hf command
         self._defer_cleanup = True  # locals deleted only after the checksum sweep
         self._backup_quiet()

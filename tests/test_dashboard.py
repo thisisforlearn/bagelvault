@@ -29,6 +29,17 @@ def test_tracker_events_and_idempotent_done() -> None:
     assert tracker.sent_bytes() == 100  # only file_sent counts toward rate
 
 
+def test_file_progress_counts_bytes_once() -> None:
+    tracker = UploadProgress()
+    tracker.register_files("AbC_-123xyZ", {"a.mp4": 100})
+    tracker.on_event("file_start", "AbC_-123xyZ", "a.mp4", 100)
+    tracker.on_event("file_progress", "AbC_-123xyZ", "a.mp4", 40)
+    tracker.on_event("file_progress", "AbC_-123xyZ", "a.mp4", 80)
+    tracker.on_event("file_sent", "AbC_-123xyZ", "a.mp4", 100)
+    tracker.on_event("file_done", "AbC_-123xyZ", "a.mp4", 100)
+    assert tracker.sent_bytes() == 100  # progress deltas + remainder, no double count
+
+
 def test_done_phase_credits_registered_files() -> None:
     tracker = UploadProgress()
     tracker.register_files("AbC_-123xyZ", {"a.mp4": 100, "b.mp4": 300})

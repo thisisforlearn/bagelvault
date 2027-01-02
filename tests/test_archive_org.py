@@ -105,6 +105,55 @@ def test_journal_skips_resend_and_forgets(app_config, logger, tmp_path) -> None:
     assert client._journal_entry(bundle, artifact) is None
 
 
+def test_deadline_reader_aborts_and_reports(tmp_path) -> None:
+    from bagelvault.archive_org import _DeadlineReader
+
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"hello world")
+    sent: list[int] = []
+    with open(path, "rb") as handle:
+        reader = _DeadlineReader(handle, deadline_seconds=-1, on_progress=sent.append)
+        with pytest.raises(TimeoutError):
+            reader.read(4)
+        assert reader.timed_out is True
+    with open(path, "rb") as handle:
+        reader2 = _DeadlineReader(handle, deadline_seconds=60, on_progress=sent.append)
+        assert reader2.read(5) == b"hello"
+        assert sent[-1] == 5
+
+
+def test_direct_put_path_sends_file(app_config, logger, tmp_path) -> None:
+    bundle = _bundle_for(tmp_path)
+    artifact = bundle.artifacts[0]
+    client = ArchiveOrgClient(app_config, ArchiveCredentials("access123", "secret123"), logger)
+    client.use_direct_put = True
+    seen: dict = {}
+
+    class FakeSession:
+        def put(self, url, data=None, headers=None, timeout=None):
+            seen["url"] = url
+            seen["headers"] = headers
+            body = b""
+            while True:
+                chunk = data.read(65536)
+                if not chunk:
+                    break
+                body += chunk
+            seen["body_len"] = len(body)
+            return SimpleNamespace(status_code=200)
+
+    client._thread_session = lambda: FakeSession()
+    events: list[tuple] = []
+    client.file_progress_hook = lambda *a: events.append(a)
+    client._get_item = lambda *a, **k: SimpleNamespace(exists=False)
+    assert client._upload_one_file(object(), bundle, artifact, {}) == 1
+    assert seen["url"].endswith(f"/{bundle.identifier}/{artifact.remote_name}")
+    assert seen["headers"]["x-amz-auto-make-bucket"] == "1"
+    assert seen["body_len"] == artifact.size
+    assert any(e[0] == "file_progress" for e in events)
+    assert any(e[0] == "file_sent" for e in events)
+
+
 def test_file_progress_hook_events(app_config, logger, tmp_path) -> None:
     bundle = _bundle_for(tmp_path)
     events: list[tuple] = []
