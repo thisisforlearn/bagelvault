@@ -83,6 +83,14 @@ class _UploadCancelled(Exception):
     """Internal: task was cancelled before starting (peer failure)."""
 
 
+def _upload_deadline_seconds(size_bytes: int) -> float:
+    """Total per-file deadline: allows a legitimately slow 0.08 MiB/s
+    trickle, clamped to [10 min, 3 h]. A 938 MiB master at IA's current
+    ~0.23 MiB/s needs ~4100s — the old 3600s cap aborted it at 93%."""
+    size_mib = size_bytes / (1024 * 1024)
+    return max(600.0, min(10800.0, size_mib * 12))
+
+
 class _DeadlineReader:
     """File wrapper enforcing a total upload deadline and reporting bytes sent.
 
@@ -91,6 +99,8 @@ class _DeadlineReader:
     a file forever — read timeouts alone never fire in that case).
     """
 
+    mode = "rb"  # urllib3/http.client inspect .mode on file-like bodies
+
     def __init__(self, handle, deadline_seconds: float, on_progress=None):
         self._handle = handle
         self._deadline = deadline_seconds
@@ -98,6 +108,11 @@ class _DeadlineReader:
         self._started = time.monotonic()
         self.sent = 0
         self.timed_out = False
+        self.name = getattr(handle, "name", None)
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._handle, "closed", False))
 
     def read(self, size: int = -1) -> bytes:
         if time.monotonic() - self._started > self._deadline:
@@ -711,8 +726,7 @@ class ArchiveOrgClient:
         url = (
             f"https://s3.us.archive.org/{bundle.identifier}/{quote(artifact.remote_name, safe='')}"
         )
-        size_mib = artifact.size / (1024 * 1024)
-        deadline_s = max(600.0, min(3600.0, size_mib * 10))  # floor 0.1 MiB/s
+        deadline_s = _upload_deadline_seconds(artifact.size)
         headers = {
             "Authorization": (f"LOW {self.credentials.access_key}:{self.credentials.secret_key}"),
             "x-amz-auto-make-bucket": "1",

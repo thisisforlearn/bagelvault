@@ -105,6 +105,15 @@ def test_journal_skips_resend_and_forgets(app_config, logger, tmp_path) -> None:
     assert client._journal_entry(bundle, artifact) is None
 
 
+def test_upload_deadline_formula() -> None:
+    from bagelvault.archive_org import _upload_deadline_seconds
+
+    mib = 1024 * 1024
+    assert _upload_deadline_seconds(10 * mib) == 600.0  # floor
+    assert _upload_deadline_seconds(57 * mib) == 684.0
+    assert _upload_deadline_seconds(938 * mib) == 10800.0  # cap: live-verified size
+
+
 def test_deadline_reader_aborts_and_reports(tmp_path) -> None:
     from bagelvault.archive_org import _DeadlineReader
 
